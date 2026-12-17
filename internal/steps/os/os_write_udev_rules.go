@@ -53,9 +53,8 @@ func stepWriteUdevRules() *runner.Step {
 
 			devYfsDir := "/dev/yfs"
 
-			systemdgStr := ctx.GetParamString("yac_systemdg", "")
-			datadgStr := ctx.GetParamString("yac_datadg", "")
-			archdgStr := ctx.GetParamString("yac_archdg", "")
+			// 多套 HA：本机所在套的盘列表（他套盘不进本机 rules）
+			systemdgStr, datadgStr, archdgStr := SuiteDGDiskStrings(ctx)
 
 			systemdg, _ := ParseDiskGroupConfig(systemdgStr)
 			datadg, _ := ParseDiskGroupConfig(datadgStr)

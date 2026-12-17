@@ -8,13 +8,13 @@ import (
 	"github.com/yinstall/internal/runner"
 )
 
-// DiskGroupConfig 表示一组 YAC 盘配置（Name 为可选 legacy 角色标签，非 YFS 组名）。
+// DiskGroupConfig 表示一组 YAC 盘配置（Name 为保留字段，恒空：legacy 角色标签已删除）。
 type DiskGroupConfig struct {
 	Name  string
 	Disks []string
 }
 
-// ParseDiskGroupConfig 解析盘参数：推荐 `/dev/a,/dev/b`；兼容旧 `role:/dev/a,/dev/b`。
+// ParseDiskGroupConfig 解析盘参数：纯路径列表 `/dev/a,/dev/b`；legacy `role:/dev/...` 已删除（Error）。
 func ParseDiskGroupConfig(config string) (*DiskGroupConfig, error) {
 	name, disks, err := splitYACDiskGroupSpec(config)
 	if err != nil {
@@ -26,25 +26,17 @@ func ParseDiskGroupConfig(config string) (*DiskGroupConfig, error) {
 	return &DiskGroupConfig{Name: name, Disks: disks}, nil
 }
 
-// splitYACDiskGroupSpec 拆出可选 role 与盘路径列表；空串返回 "", nil, nil。
+// splitYACDiskGroupSpec 拆出盘路径列表；空串返回 "", nil, nil。
+// 串含 ':' 即 Error：套间 ':' 在 CLI 层已按套拆分，此处不应再出现（含旧 role: 前缀形态）。
 func splitYACDiskGroupSpec(config string) (name string, disks []string, err error) {
 	config = strings.TrimSpace(config)
 	if config == "" {
 		return "", nil, nil
 	}
-	diskPart := config
-	if idx := strings.Index(config, ":"); idx > 0 {
-		role := strings.TrimSpace(config[:idx])
-		rest := strings.TrimSpace(config[idx+1:])
-		// legacy：role 不含 / 与逗号（避免把路径误判为角色）
-		if role != "" && !strings.ContainsAny(role, "/,") {
-			if rest == "" {
-				return "", nil, fmt.Errorf("disk role '%s' must have at least one disk", role)
-			}
-			name = role
-			diskPart = rest
-		}
+	if strings.Contains(config, ":") {
+		return "", nil, fmt.Errorf("legacy 'role:paths' disk syntax was removed; pass pure comma-separated paths (':' between suites is split by the CLI before this parser)")
 	}
+	diskPart := config
 	for _, d := range strings.Split(diskPart, ",") {
 		d = strings.TrimSpace(d)
 		if d != "" {
@@ -102,9 +94,7 @@ func stepValidateYacDiskgroups() *runner.Step {
 				return fmt.Errorf("not in YAC mode, skipping diskgroup validation")
 			}
 
-			systemdgStr := ctx.GetParamString("yac_systemdg", "")
-			datadgStr := ctx.GetParamString("yac_datadg", "")
-			archdgStr := ctx.GetParamString("yac_archdg", "")
+			systemdgStr, datadgStr, archdgStr := SuiteDGDiskStrings(ctx)
 
 			systemdg, err := ParseDiskGroupConfig(systemdgStr)
 			if err != nil {
@@ -201,9 +191,7 @@ func stepValidateYacDiskgroups() *runner.Step {
 				ctx.Logger.Info("Appliance platform: none (or unsupported)")
 			}
 
-			systemdgStr := ctx.GetParamString("yac_systemdg", "")
-			datadgStr := ctx.GetParamString("yac_datadg", "")
-			archdgStr := ctx.GetParamString("yac_archdg", "")
+			systemdgStr, datadgStr, archdgStr := SuiteDGDiskStrings(ctx)
 
 			// 解析 systemdg（必填）
 			systemdg, err := ParseDiskGroupConfig(systemdgStr)

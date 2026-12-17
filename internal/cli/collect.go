@@ -136,6 +136,8 @@ func runCollect(cmd *cobra.Command, args []string) error {
 	} else {
 		flags.Local = false
 	}
+	// collect 无套语义：':' 与 ',' 统一按 ',' 展开保序。
+	flags.Targets = FlattenTargetFlags(flags.Targets)
 
 	// 确定输出目录（默认 ./output/collect/<timestamp>，无写权限时回退到系统临时目录）
 	outDir, outFallback, err := archive.ResolveOutputDir(flags.Output, "collect")

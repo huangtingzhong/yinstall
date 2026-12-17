@@ -145,6 +145,8 @@ func runYCM(cmd *cobra.Command, args []string) error {
 	} else {
 		flags.Local = false
 	}
+	// ycm 无套语义：':' 与 ',' 统一按 ',' 展开保序（多套写法仅 db/os/standby/clean 支持）。
+	flags.Targets = FlattenTargetFlags(flags.Targets)
 
 	ResolveOSUserPassword(cmd, flags, ycmOSUser, &ycmOSUserPassword)
 

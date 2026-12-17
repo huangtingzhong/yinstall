@@ -1,0 +1,16 @@
+# yinstall parameter file (flat keys = long CLI flag names without --)
+# Usage: yinstall db --config /path/to/this.yaml
+# Copy one file per environment (multi-IP / multi-DB). CLI flags override file values.
+# On exit, yinstall overwrites this file with effective flag values (comments may be lost).
+
+# 多套（安装期主备）必须写单个字符串：p1,p2:s1,s2（YAML 列表会被逗号拼接、丢失 ':' 套边界）
+targets:
+  - 10.10.10.130
+ssh-user: root
+# ssh-password: "your-password"
+# ssh-port: 22
+# os-yum-mode: 10.10.10.148:9090/OracleLinux-R8-U8-aarch64-dvd
+# include-steps:
+#   - C-007
+# archive: false
+# precheck: true

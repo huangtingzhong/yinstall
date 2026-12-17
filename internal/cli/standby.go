@@ -230,8 +230,8 @@ Paths:
   - CE/YAC primary with --yac: yasboot config group gen -t ce + host add + group add
     (N-node YAC standby or single-node YAC standby). Requires --yac-inter-cidr, --yac-systemdg,
     --yac-datadg, --yac-vips (VIP count must equal standby node count).
-    --yac-*dg values are comma-separated disk paths (e.g. /dev/yfs/sys1,/dev/yfs/sys2);
-    legacy role:/dev/... is still accepted. YFS diskgroup names stay SYSTEM/DG0 (not renameable).
+    --yac-*dg values are comma-separated pure disk paths (e.g. /dev/yfs/sys1,/dev/yfs/sys2);
+    legacy role:/dev/... prefix was removed (error; pass pure paths). YFS diskgroup names stay SYSTEM/DG0 (not renameable).
 
 Topology:
   - OM host: yasom + stage dir; yasboot gen/host add/node|group add run here (SSH uses global -u/-p/--ssh-port).
@@ -354,6 +354,18 @@ type standbyHostExecutors struct {
 	omSameAsPrimary bool
 }
 
+// standbyHostsToTargetHosts 把备机 HostInfo 列表转为 runner.TargetHost（BUG-11：供 E-012 libssl 兜底显式取用）。
+func standbyHostsToTargetHosts(hosts []*HostInfo) []runner.TargetHost {
+	out := make([]runner.TargetHost, 0, len(hosts))
+	for _, h := range hosts {
+		if h == nil || h.Executor == nil {
+			continue
+		}
+		out = append(out, runner.TargetHost{Host: h.Host, Executor: &runnerExecAdapter{e: h.Executor}})
+	}
+	return out
+}
+
 func (t *standbyHostExecutors) close() {
 	if t == nil {
 		return
@@ -403,6 +415,46 @@ func runStandby(cmd *cobra.Command, args []string) error {
 	}
 
 	ResolveOSUserPassword(cmd, flags, osUser, &osUserPassword)
+
+	// standby 一次只扩一组备：-t 与 db 共用冒号解析器，但套数必须为 1（多套 → Error）。
+	standbyGroups, err := ParseColonGroups(flags.Targets)
+	if err != nil {
+		return fmt.Errorf("invalid --targets: %w", err)
+	}
+	if len(standbyGroups) > 1 {
+		return fmt.Errorf("standby expansion adds one standby group at a time; remove ':' between suites in --targets (install-time primary+standby uses 'yinstall db')")
+	}
+	if len(standbyGroups) == 1 {
+		flags.Targets = standbyGroups[0]
+	}
+	// yac 类 flag 单套强制：盘走 ParseDiskPathSuites（含 legacy role 拒绝）；CIDR 类含 ':' 即多套 → Error。
+	for _, f := range []struct{ raw, name string }{
+		{yacSystemDG, "yac-systemdg"}, {yacDataDG, "yac-datadg"}, {yacArchDG, "yac-archdg"},
+	} {
+		if _, derr := ParseDiskPathSuites(f.raw, f.name, 1); derr != nil {
+			return derr
+		}
+	}
+	for _, f := range []struct{ raw, name string }{
+		{yacInterCIDR, "--yac-inter-cidr"}, {yacPublicNetwork, "--yac-public-network"},
+		{yacScanIPs, "--yac-scan-ips"},
+	} {
+		if strings.Contains(f.raw, ":") {
+			return fmt.Errorf("%s accepts a single-suite value only; ':' suites are not supported for standby expansion", f.name)
+		}
+	}
+	if sn, serr := ParseScanNameSuites(yacScanName); serr != nil {
+		return fmt.Errorf("invalid --yac-scanname: %w", serr)
+	} else if len(sn) > 1 {
+		// dns:name 仍是单套；仅多套 scanname 拒绝（§4.6 Q3）
+		return fmt.Errorf("--yac-scanname accepts a single-suite value only; ':' suites are not supported for standby expansion")
+	}
+	// BUG-02：--yac-vips 归一（逗号串/重复 flag 均视为单套列表；':' 套分隔拒绝），
+	// 后续入口校验与 params 写入统一使用该结果
+	standbyVIPsFlat, verr := FlattenStandbyVIPsInput(yacVIPs)
+	if verr != nil {
+		return verr
+	}
 
 	// 设置主库 SSH 参数默认值（继承全局参数）
 	if primarySSHUser == "" {
@@ -474,7 +526,7 @@ func runStandby(cmd *cobra.Command, args []string) error {
 		}
 		// inter-cidr / systemdg / datadg / vips 允许空：留待拓扑解析后自动发现
 		// （inter-cidr ← 主库 LISTEN_ADDR；systemdg/datadg ← 备库 /dev/yfs udev；vips ← 自动生成）
-		if err := standbysteps.ValidateStandbyCEProvidedParams(yacInterCIDR, yacSystemDG, yacDataDG, yacVIPs, standbyNodeCount); err != nil {
+		if err := standbysteps.ValidateStandbyCEProvidedParams(yacInterCIDR, yacSystemDG, yacDataDG, standbyVIPsFlat, standbyNodeCount); err != nil {
 			return err
 		}
 	} else {
@@ -632,6 +684,10 @@ func runStandby(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	defer closeStandbyExecutors(standbyHosts)
+
+	// BUG-11：把备机 targets（含各自 executor）注入 params——standby 域 OM 侧步骤的
+	// ctx.TargetHosts 恒空，E-012 的 K6 libssl 兜底必须显式取该集合才能打到备机
+	params["standby_target_hosts"] = standbyHostsToTargetHosts(standbyHosts)
 
 	// 跳过 E-002 时仍需解析 CE/SE，再做备侧网段/VIP 校验（写回同一 params）
 	if resolved, _ := params["standby_ce_path_resolved"].(bool); !resolved {
@@ -911,7 +967,10 @@ func buildStandbyParams(flags GlobalFlags) map[string]interface{} {
 	params["db_begin_port"] = standbyBeginPort
 	params["yac_inter_cidr"] = yacInterCIDR
 	params["yac_public_network"] = yacPublicNetwork
-	params["yac_vips"] = yacVIPs
+	// BUG-02：与入口校验同源归一（此处为独立函数作用域，重算一次；':' 已在入口拦截）
+	if vflat, verr := FlattenStandbyVIPsInput(yacVIPs); verr == nil {
+		params["yac_vips"] = vflat
+	}
 	diskFound := strings.TrimSpace(yacDiskFoundPath)
 	if diskFound == "" {
 		diskFound = dbsteps.DefaultYACDiskFoundPath

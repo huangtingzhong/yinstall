@@ -145,7 +145,7 @@ func init() {
 	dbCmd.Flags().BoolVar(&yacEnsureOSPassword, "yac-ensure-os-password", true,
 		"YAC: verify product user SSH password before ce gen; reset to --os-user-password on mismatch when login user has root/sudo (default: true)")
 	dbCmd.Flags().BoolVar(&dbOmSecondary, "om-secondary", true,
-		"YAC: after install, deploy secondary yasom on non-primary --targets (default: true; --om-secondary=false to skip; reuses standby/om secondary steps)")
+		"YAC or SE HA: after install, deploy secondary yasom on non-primary --targets (default: true; --om-secondary=false to skip; reuses standby/om secondary steps)")
 	dbCmd.Flags().StringVar(&dbOmSecondaryScope, "om-secondary-scope", "targets",
 		"YAC OM secondary scope: targets (other --targets) or cluster (all non-primary hosts from yasom status)")
 
@@ -192,13 +192,36 @@ func runDB(cmd *cobra.Command, args []string) error {
 		flags.Local = false
 	}
 
+	// 解析 -t 多套（冒号=套间分隔，第 1 套为主；重复 flag 按出现顺序拼接）；单套扁平与现网兼容。
+	targetGroups, err := ParseColonGroups(flags.Targets)
+	if err != nil {
+		return fmt.Errorf("invalid --targets: %w", err)
+	}
+	wantHATopology := len(targetGroups) >= 2
+	if len(targetGroups) > 0 {
+		flags.Targets = FlattenGroups(targetGroups)
+	}
+	var primaryGroup []string
+	var standbyGroups [][]string
+	if wantHATopology {
+		primaryGroup, standbyGroups, err = ValidateHATargetGroups(targetGroups)
+		if err != nil {
+			return err
+		}
+	}
+
 	ResolveOSUserPassword(cmd, flags, osUser, &osUserPassword)
 
 	// 未显式指定的 stage/home/data/log 按 --os-user 与 --db-port 推导（避免 tpcc 用户仍用 /home/yashan/...）。
 	applyDBUserPathDefaults(cmd)
 
-	// 判定 YAC 模式
-	isYACMode := yacMode || len(flags.Targets) >= 2
+	// 判定 YAC 模式：无 ':' 时现网不变（targets>=2 自动 YAC）；有 ':'（HA）按主组节点数分流 SE HA / YAC HA。
+	isYACMode := yacMode
+	if wantHATopology {
+		isYACMode = len(primaryGroup) >= 2 || yacMode
+	} else {
+		isYACMode = yacMode || len(flags.Targets) >= 2
+	}
 	yacAccessMode = dbsteps.NormalizeYACAccessMode(yacAccessMode)
 
 	if isYACMode {
@@ -213,6 +236,81 @@ func runDB(cmd *cobra.Command, args []string) error {
 
 	if dbEnablePluggable && dbMode == "mysql" {
 		return fmt.Errorf("--db-enable-pluggable is mutually exclusive with --db-mode mysql (use compat=mysql on --db-pdb instead)")
+	}
+
+	if wantHATopology {
+		if !isYACMode {
+			// SE HA：每套恰好 1 IP；禁止 --yac-* 盘网/VIP/SCAN/inter 参数（--db-replica-cidr 的 ':' 仍允许）。
+			for i, g := range targetGroups {
+				if len(g) != 1 {
+					return fmt.Errorf("SE HA (--targets ':' suites without --yac) requires exactly 1 IP per suite; suite %d has %d IPs (use --yac for CE standby groups)", i+1, len(g))
+				}
+			}
+			for _, f := range []struct{ raw, name string }{
+				{yacSystemDG, "yac-systemdg"}, {yacDataDG, "yac-datadg"}, {yacArchDG, "yac-archdg"},
+				{strings.Join(yacVIPs, ","), "yac-vips"}, {yacPublicNetwork, "yac-public-network"},
+				{yacScanIPs, "yac-scan-ips"}, {yacInterCIDR, "yac-inter-cidr"}, {yacScanName, "yac-scanname"},
+			} {
+				if strings.TrimSpace(f.raw) != "" {
+					return fmt.Errorf("--%s is not supported for SE HA (--targets ':' suites without --yac); CE standby groups require --yac", f.name)
+				}
+			}
+			if _, err := ParseAlignedSuites(dbReplicaCIDR, "db-replica-cidr", len(targetGroups)); err != nil {
+				return err
+			}
+		} else {
+			// YAC HA：Ns<=Np（yasboot 拒绝 Ns>Np）；备套等长已由 ValidateHATargetGroups 校验。
+			if err := ValidateHAStandbyNodeLimit(primaryGroup, standbyGroups); err != nil {
+				return err
+			}
+			// 盘/网段/scanname/vips 含 ':' 时套数对齐；盘参拒绝 legacy role 形态。
+			suiteCount := len(targetGroups)
+			for _, f := range []struct{ raw, name string }{
+				{yacSystemDG, "yac-systemdg"}, {yacDataDG, "yac-datadg"}, {yacArchDG, "yac-archdg"},
+			} {
+				if _, err := ParseDiskPathSuites(f.raw, f.name, suiteCount); err != nil {
+					return err
+				}
+			}
+			for _, f := range []struct{ raw, name string }{
+				{yacPublicNetwork, "yac-public-network"}, {yacScanIPs, "yac-scan-ips"},
+				{yacInterCIDR, "yac-inter-cidr"}, {dbReplicaCIDR, "db-replica-cidr"},
+			} {
+				if _, err := ParseAlignedSuites(f.raw, f.name, suiteCount); err != nil {
+					return err
+				}
+			}
+			if sn, serr := ParseScanNameSuites(yacScanName); serr != nil {
+				return fmt.Errorf("invalid --yac-scanname: %w", serr)
+			} else if len(sn) > 1 && len(sn) != suiteCount {
+				return fmt.Errorf("--yac-scanname: suite count %d does not match --targets suite count %d", len(sn), suiteCount)
+			}
+			if len(yacVIPs) > 0 && yacAccessMode != "direct" {
+				vipGroups, verr := ParseColonGroups(yacVIPs)
+				if verr != nil {
+					return fmt.Errorf("invalid --yac-vips: %w", verr)
+				}
+				if len(vipGroups) > 1 && len(vipGroups) != suiteCount {
+					return fmt.Errorf("--yac-vips: suite count %d does not match --targets suite count %d", len(vipGroups), suiteCount)
+				}
+			}
+		}
+
+		// --db-nodes 显式时须与推导一致；extra 不得再带拓扑 flag（A14：extra-args CE 主备仅限无 ':' 场景）
+		// YAC HA：推导 --node=Np（主套节点数），不是 flatten 后的主机总数；SE HA 每套 1 IP 时 flat==套数，与 se gen --node 一致。
+		if dbNodes > 0 {
+			expectedNodes := ExpectedDBNodeCount(isYACMode, len(primaryGroup), len(flags.Targets))
+			if dbNodes != expectedNodes {
+				return fmt.Errorf("--db-nodes %d conflicts with --targets derived node count %d; omit --db-nodes for auto-detection", dbNodes, expectedNodes)
+			}
+		}
+		if extra := strings.TrimSpace(dbYasbootGenExtraArgs); extra != "" {
+			for _, f := range []string{"--group", "--node", "--standby-node"} {
+				if strings.Contains(extra, f+" ") || strings.HasSuffix(extra, f) || strings.Contains(extra, f+"=") {
+					return fmt.Errorf("--yasboot-gen-extra-args contains %s which conflicts with the ':'-suite topology (topology flags are derived from --targets); remove it (extra-args CE primary/standby only applies without ':')", f)
+				}
+			}
+		}
 	}
 
 	if _, err := dbsteps.CanonicalYashanCharacterSet(dbCharacterSet); err != nil {
@@ -323,7 +421,8 @@ func runDB(cmd *cobra.Command, args []string) error {
 	}
 
 	// YAC 备 OM：默认启用；SE / 单节点忽略
-	wantOMSecondary := isYACMode && dbOmSecondary && len(flags.Targets) >= 2
+	// OM secondary：YAC（单集群/HA）或 SE HA 均默认部署备 yasom；主 OM=flat[0]，targets 范围=其余全部 flat（§9#34）
+	wantOMSecondary := (isYACMode || wantHATopology) && dbOmSecondary && len(flags.Targets) >= 2
 	if isYACMode {
 		if dbOmSecondary {
 			scope := strings.ToLower(strings.TrimSpace(dbOmSecondaryScope))
@@ -343,6 +442,14 @@ func runDB(cmd *cobra.Command, args []string) error {
 
 	// 构建 params
 	params := buildDBParams(isYACMode, len(flags.Targets))
+	if wantHATopology {
+		if err := writeHASuiteParams(params, targetGroups, logger); err != nil {
+			return err
+		}
+		if !isYACMode {
+			params["se_ha_node_count"] = len(targetGroups)
+		}
+	}
 	params["sudo"] = flags.UseSudo
 	params["target_ips"] = flags.Targets
 	params["ssh_port"] = flags.SSHPort
@@ -356,15 +463,24 @@ func runDB(cmd *cobra.Command, args []string) error {
 	}
 
 	if isYACMode && yacAccessMode == "scan" {
-		if yacScanName == "" {
+		// 多套时取主套 scanname（writeHASuiteParams 已归一 params；此处读包变量需按套截取）
+		scanName := yacScanName
+		if wantHATopology {
+			if sn, serr := ParseScanNameSuites(yacScanName); serr != nil {
+				return fmt.Errorf("invalid --yac-scanname: %w", serr)
+			} else if len(sn) > 0 {
+				scanName = sn[0]
+			}
+		}
+		if scanName == "" {
 			params["yac_scan_mode"] = "local"
 			params["yac_scanname"] = dbClusterName + "-scan"
-		} else if strings.HasPrefix(yacScanName, "dns:") {
+		} else if strings.HasPrefix(scanName, "dns:") {
 			params["yac_scan_mode"] = "dns"
-			params["yac_scanname"] = strings.TrimPrefix(yacScanName, "dns:")
+			params["yac_scanname"] = strings.TrimPrefix(scanName, "dns:")
 		} else {
 			params["yac_scan_mode"] = "local"
-			params["yac_scanname"] = yacScanName
+			params["yac_scanname"] = scanName
 		}
 	}
 
@@ -437,8 +553,8 @@ func runDB(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// 进度：分母 = 非 Optional 安装步 +（--archive 时）非 Optional 且跳过 R-001 的 collect 步
-	plannedProgress := runner.CountNonOptionalSteps(progressSteps)
+	// BUG-09：分母=最终列表全长（冻结）+ 挂钩 collect 预加
+	plannedProgress := len(progressSteps) // BUG-09：分母=最终列表全长（冻结）
 	if flags.ArchiveOnSuccess && !flags.DryRun && !flags.Precheck {
 		plannedProgress += CountArchiveCollectSteps("db", isYACMode, flags)
 	}
@@ -770,7 +886,7 @@ func buildDBParams(isYACMode bool, targetCount int) map[string]interface{} {
 	params["yac_inter_cidr"] = yacInterCIDR
 	params["yac_public_network"] = yacPublicNetwork
 	params["yac_access_mode"] = yacAccessMode
-	params["yac_vips"] = yacVIPs
+	params["yac_vips"] = FlattenTargetFlags(yacVIPs)
 	params["yac_scanname"] = yacScanName
 	params["yac_scan_ips"] = yacScanIPs
 	params["yac_disk_found_path"] = yacDiskFoundPath

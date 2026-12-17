@@ -96,6 +96,21 @@ YAC 双节点示例：
 ./yinstall db -t 10.10.10.125,10.10.10.126 -u root -P 'your-ssh-password' --yac
 ```
 
+安装期主备同装（`:` 分多套，第 1 套为主、其后为备）：
+
+```bash
+# SE 一主一备
+./yinstall db -t 10.10.10.170:10.10.10.153 -u root --skip-os=false
+
+# YAC 1 主 1 从（盘可同路径串；HA+vip 必须 --yac-vips 按套显式，禁止自动生成）
+./yinstall db -t 10.10.10.172,10.10.10.173:10.10.10.182,10.10.10.183 \
+  --yac-inter-cidr 10.10.234.0/24 \
+  --yac-systemdg /dev/yfs/sys0,/dev/yfs/sys1 \
+  --yac-vips 10.10.10.200,10.10.10.201:10.10.20.200,10.10.20.201
+```
+
+要点：`-t` 单次写法内逗号=同一套多节点、冒号=套间分隔；**重复 `-t` 会按 `:` 拼成多套（BREAKING）**，同集群多节点请写单次逗号列表。盘/网段类 `--yac-*` 参数同样支持 `:` 按套（套数须与 `-t` 一致；缺备段沿用主套）。安装失败无套级自动回滚，用 `yinstall clean -t <同套写法>` 手工清理（clean 按备套先、主套后执行）。仅支持 IPv4。
+
 ### 操作系统依赖源（yum / ISO）
 
 装 OS 基线时需要能装依赖包（`--skip-os` 时不用管）。任选其一：
@@ -131,7 +146,7 @@ YAC 双节点示例：
 
 主库为 CE/YAC 时加 `--yac`，走 `config group gen -t ce` + `group add`（不是 SE 的 `node add`）。必填：`--yac-inter-cidr`、`--yac-systemdg`、`--yac-datadg`、`--yac-vips`（数量=备节点数）、`--db-admin-password`。`--yac-public-network` 可省略（E-002 可从主库 toml 继承）。
 
-`--yac-systemdg` / `--yac-datadg` 为逗号分隔盘路径（如 `/dev/yfs/sys1,/dev/yfs/sys2`）；仍兼容旧 `role:/dev/...`。产品安装后 YFS 组名固定为 `SYSTEM` / `DG0`，工具不支持改名。
+`--yac-systemdg` / `--yac-datadg` 为逗号分隔**纯盘路径**（如 `/dev/yfs/sys1,/dev/yfs/sys2`）；旧 `role:/dev/...` 前缀写法**已删除**（直接 Error，请改纯路径）。产品安装后 YFS 组名固定为 `SYSTEM` / `DG0`，工具不支持改名。
 
 **生产注意**：CE 路径默认仍会写主库 `REPLICATION_ADDR` 到 **SPFILE**，但**不会**自动重启（`--standby-restart-primary` 默认 `false`）。落盘后需在维护窗口 `cluster stop/start`，再重跑 `yinstall standby`；实验/维护窗口可显式 `--standby-restart-primary` 让工具顺带重启。
 
@@ -173,7 +188,7 @@ yinstall standby \
 
 | 参数 | 简写 | 说明 |
 |------|------|------|
-| `--targets` | `-t` | 目标主机（逗号分隔）；未指定时本机执行 |
+| `--targets` | `-t` | 目标主机（单次内逗号=同套多节点、冒号=多套且第 1 套为主；重复传入按 `:` 拼接）；未指定时本机执行 |
 | `--ssh-user` | `-u` | SSH 用户（默认 `root`） |
 | `--ssh-password` | `-P` | SSH 密码（未指定时可尝试密钥） |
 | `--ssh-key-path` | | 私钥路径（默认 `~/.ssh/id_rsa`） |

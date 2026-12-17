@@ -27,7 +27,7 @@ func stepConfigAutostartScript() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-032: Configure Autostart Script")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Configure Autostart Script")
 			for _, th := range ctx.HostsToRun() {
 				hctx := ctx.ForHost(th)
 				user := hctx.GetParamString("os_user", "yashan")

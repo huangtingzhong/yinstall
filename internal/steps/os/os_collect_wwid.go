@@ -55,10 +55,8 @@ func stepCollectWwid() *runner.Step {
 			osLogPhase(ctx, "plan", "B-025: Collect Disk WWID")
 			ctx.Logger.Info("Collecting disk WWID information...")
 
-			// 获取所有 YAC 磁盘组中的磁盘
-			systemdgStr := ctx.GetParamString("yac_systemdg", "")
-			datadgStr := ctx.GetParamString("yac_datadg", "")
-			archdgStr := ctx.GetParamString("yac_archdg", "")
+			// 获取所有 YAC 磁盘组中的磁盘（多套 HA：本机所在套）
+			systemdgStr, datadgStr, archdgStr := SuiteDGDiskStrings(ctx)
 
 			// 收集所有需要配置的磁盘
 			allDisks := make(map[string]bool)
@@ -137,10 +135,8 @@ func stepCollectWwid() *runner.Step {
 
 				// 如果需要多路径但 WWID 未收集，检查是否所有磁盘都已经是多路径设备
 				if needMultipath {
-					// 检查当前参数中的磁盘是否都是多路径设备
-					systemdgStr := ctx.GetParamString("yac_systemdg", "")
-					datadgStr := ctx.GetParamString("yac_datadg", "")
-					archdgStr := ctx.GetParamString("yac_archdg", "")
+					// 检查当前参数中的磁盘是否都是多路径设备（多套 HA：本机所在套）
+					systemdgStr, datadgStr, archdgStr := SuiteDGDiskStrings(ctx)
 
 					allMultipath := true
 					for _, dgStr := range []string{systemdgStr, datadgStr, archdgStr} {

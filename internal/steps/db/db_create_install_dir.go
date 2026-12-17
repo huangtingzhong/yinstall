@@ -48,7 +48,7 @@ func stepCreateInstallDir() *runner.Step {
 
 				// 2) 目录缺失则在 apply 阶段创建（全新安装时不存在是常态，不作为 warn 上报）
 				if strings.Contains(kind, "MISSING") {
-					hctx.Logger.Info("C-004 precheck: stage path %s absent (normal for fresh install); apply will mkdir and chown to %s:%s", stageDir, user, group)
+					hctx.Logger.Info("%s precheck: stage path %s absent (normal for fresh install); apply will mkdir and chown to %s:%s", ctx.CurrentStepID, stageDir, user, group)
 					ctx.ReportPrecheckIssue(runner.PrecheckIssue{
 						StepName:    "Create Install Directory",
 						Host:        th.Host,
@@ -108,7 +108,7 @@ func stepCreateInstallDir() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-004: Create Install Directory")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Create Install Directory")
 			for _, th := range ctx.HostsToRun() {
 				dbLogPhase(ctx, "host-start", fmt.Sprintf("host=%s", th.Host))
 				hctx := ctx.ForHost(th)

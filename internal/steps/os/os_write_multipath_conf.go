@@ -45,9 +45,8 @@ func stepWriteMultipathConf() *runner.Step {
 
 				// 检查实际的多路径设备是否存在，而不是依赖参数
 				// 因为参数可能在第一个节点上被更新，但第二个节点上还没有配置多路径
-				systemdgStr := ctx.GetParamString("yac_systemdg", "")
-				datadgStr := ctx.GetParamString("yac_datadg", "")
-				archdgStr := ctx.GetParamString("yac_archdg", "")
+				//（多套 HA：读本机所在套盘串）
+				systemdgStr, datadgStr, archdgStr := SuiteDGDiskStrings(ctx)
 
 				// 检查参数中的磁盘是否都是多路径设备
 				allMultipath := true
@@ -102,10 +101,8 @@ func stepWriteMultipathConf() *runner.Step {
 			osLogPhase(ctx, "plan", "B-026: Write Multipath Config")
 			confPath := ctx.GetParamString("yac_multipath_conf", "/etc/multipath.conf")
 
-			// 获取磁盘组配置
-			systemdgStr := ctx.GetParamString("yac_systemdg", "")
-			datadgStr := ctx.GetParamString("yac_datadg", "")
-			archdgStr := ctx.GetParamString("yac_archdg", "")
+			// 获取磁盘组配置（多套 HA：本机所在套，conf 只含本套盘）
+			systemdgStr, datadgStr, archdgStr := SuiteDGDiskStrings(ctx)
 
 			// 解析磁盘组
 			systemdg, _ := ParseDiskGroupConfig(systemdgStr)

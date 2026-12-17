@@ -42,7 +42,7 @@ func stepCheck() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-001: Check Connectivity and YAC Prerequisites")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Check Connectivity and YAC Prerequisites")
 			ctx.Logger.Info("Connectivity and prerequisites check completed (standalone mode)")
 			return nil
 		},
@@ -181,16 +181,18 @@ func RunConnectivityAndYACPrecheck(hosts []HostExec, params map[string]interface
 	skipOS := getParamBool(params, "db_skip_os", false)
 
 	if !isYACMode {
-		// 单机：若 --skip-os，产品用户须已存在；若包含 OS 基线（未 skip），用户由 B-003 创建，
-		// 全局预检在 Phase 2 开头执行时早于 B-003 的 apply，故不在此强制要求用户已存在（与 B-010/C-006 预检策略一致）。
-		h := hosts[0]
+		// 单机 / SE HA：若 --skip-os，产品用户须已在**全部主机**存在（SE HA 多机逐台检查；单机行为不变）；
+		// 若包含 OS 基线（未 skip），用户由 B-003 创建，全局预检在 Phase 2 开头执行时早于 B-003 的 apply，
+		// 故不在此强制要求用户已存在（与 B-010/C-006 预检策略一致）。
 		if skipOS {
-			ru, _ := c001Exec(h, logger, fmt.Sprintf("id -u %s 2>/dev/null", user), false)
-			uid := strings.TrimSpace(execStdout(ru))
-			if uid == "" {
-				return fmt.Errorf("user %s does not exist on node %s; with --skip-os create the user first or run OS preparation", user, h.Host)
+			for _, h := range hosts {
+				ru, _ := c001Exec(h, logger, fmt.Sprintf("id -u %s 2>/dev/null", user), false)
+				uid := strings.TrimSpace(execStdout(ru))
+				if uid == "" {
+					return fmt.Errorf("user %s does not exist on node %s; with --skip-os create the user first or run OS preparation", user, h.Host)
+				}
+				logger.Info("Standalone (--skip-os): product user %s exists on %s (UID=%s)", user, h.Host, uid)
 			}
-			logger.Info("Standalone (--skip-os): product user %s exists on %s (UID=%s)", user, h.Host, uid)
 		} else {
 			logger.Info("Standalone with OS baseline: deferring product user existence to step order (B-003 creates user before DB steps that need it)")
 		}
@@ -205,7 +207,49 @@ func RunConnectivityAndYACPrecheck(hosts []HostExec, params map[string]interface
 		return err
 	}
 
-	// 3. YAC: collect shared disk list and verify each disk is available on every node
+	// 3. YAC: 共享盘可见性校验（多套 HA 按套：套 k 盘仅需在套 k 主机可见，禁止跨套全盘全员）
+	allHostNames := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		allHostNames = append(allHostNames, h.Host)
+	}
+	groups := ossteps.SuiteHostsFromParams(params, allHostNames)
+	if len(groups) > 1 {
+		for k, g := range groups {
+			suiteHosts := c001HostsInSet(hosts, g)
+			if len(suiteHosts) == 0 {
+				continue
+			}
+			var suiteDisks []string
+			for _, key := range []string{"yac_systemdg", "yac_datadg", "yac_archdg"} {
+				dgStr := ossteps.SuiteParamString(params, key, k)
+				if dgStr == "" {
+					continue
+				}
+				dg, err := ossteps.ParseDiskGroupConfig(dgStr)
+				if err != nil || dg == nil {
+					continue
+				}
+				for _, d := range dg.Disks {
+					if d = strings.TrimSpace(d); d != "" {
+						suiteDisks = append(suiteDisks, d)
+					}
+				}
+			}
+			for _, h := range suiteHosts {
+				for _, disk := range suiteDisks {
+					result, _ := c001Exec(h, logger, fmt.Sprintf("test -b %s && echo ok", disk), false)
+					if result == nil || result.GetExitCode() != 0 || !strings.Contains(result.GetStdout(), "ok") {
+						return fmt.Errorf("shared disk %s is not available on node %s (suite %d)", disk, h.Host, k+1)
+					}
+				}
+			}
+			logger.Info("Suite %d: all %d disk(s) available on %d node(s)", k+1, len(suiteDisks), len(suiteHosts))
+		}
+		logger.ConsoleWithType(stepID, "Check Connectivity and YAC Prerequisites", firstHost, "success", "", "", time.Duration(0))
+		return nil
+	}
+
+	// 单套：现网行为（全盘全员校验）
 	systemdgStr := getParamString(params, "yac_systemdg", "")
 	datadgStr := getParamString(params, "yac_datadg", "")
 	archdgStr := getParamString(params, "yac_archdg", "")
@@ -241,6 +285,30 @@ func RunConnectivityAndYACPrecheck(hosts []HostExec, params map[string]interface
 
 	logger.ConsoleWithType(stepID, "Check Connectivity and YAC Prerequisites", firstHost, "success", "", "", time.Duration(0))
 	return nil
+}
+
+// c001HostNames 提取 HostExec 的 host 名列表（供套划分）。
+func c001HostNames(hosts []HostExec) []string {
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		out = append(out, h.Host)
+	}
+	return out
+}
+
+// c001HostsInSet 过滤属于集合 set 的 HostExec 子集（保序）。
+func c001HostsInSet(hosts []HostExec, set []string) []HostExec {
+	want := make(map[string]bool, len(set))
+	for _, h := range set {
+		want[h] = true
+	}
+	out := make([]HostExec, 0, len(set))
+	for _, h := range hosts {
+		if want[h.Host] {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 // runYACIdentityConsistency 校验各节点产品用户 UID/GID/组一致（用户须已存在）。

@@ -42,7 +42,7 @@ func stepScannameCheck() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-013: Resolve SCAN Name and Check Subnet")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Resolve SCAN Name and Check Subnet")
 			if !ctx.GetParamBool("yac_mode", false) {
 				return nil
 			}

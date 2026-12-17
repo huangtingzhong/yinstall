@@ -54,7 +54,7 @@ func StepSetDBTimezone() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-035: Set DB Timezone")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Set DB Timezone")
 			tz, err := resolveDBTimeZoneForInstall(ctx)
 			if err != nil {
 				return err

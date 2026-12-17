@@ -161,11 +161,11 @@ func registerOSYACDiskGroupFlags(cmd *cobra.Command, cfg registerOSFlagsConfig) 
 	if cfg.forDB {
 		prefix = "[OS] "
 	}
-	cmd.Flags().StringVar(&yacSystemDG, "yac-systemdg", "", prefix+"System disks (comma-separated paths, e.g. /dev/sda,/dev/sdb; legacy role:paths OK)")
-	cmd.Flags().StringVar(&yacDataDG, "yac-datadg", "", prefix+"Data disks (comma-separated paths, e.g. /dev/sdc,/dev/sdd; legacy role:paths OK)")
-	cmd.Flags().StringVar(&yacArchDG, "yac-archdg", "", prefix+"Archive disks (comma-separated paths, optional; legacy role:paths OK)")
+	cmd.Flags().StringVar(&yacSystemDG, "yac-systemdg", "", prefix+"System disks (comma-separated paths, e.g. /dev/sda,/dev/sdb; ':' separates suites, count must match --targets suites)")
+	cmd.Flags().StringVar(&yacDataDG, "yac-datadg", "", prefix+"Data disks (comma-separated paths, e.g. /dev/sdc,/dev/sdd; ':' separates suites, count must match --targets suites)")
+	cmd.Flags().StringVar(&yacArchDG, "yac-archdg", "", prefix+"Archive disks (comma-separated paths, optional; ':' separates suites, count must match --targets suites)")
 	cmd.Flags().BoolVar(&yacArchDGEnable, "yac-archdg-enable", false, prefix+"Enable independent ArchDG creation (separate archive diskgroup)")
-	cmd.Flags().StringVar(&yacScanIPs, "yac-scan-ips", "", prefix+"SCAN IP addresses for local SCAN mode (comma-separated, empty=auto-allocate)")
+	cmd.Flags().StringVar(&yacScanIPs, "yac-scan-ips", "", prefix+"SCAN IP addresses for local SCAN mode (comma-separated, empty=auto-allocate; ':' separates suites, count must match --targets suites)")
 	cmd.Flags().StringVar(&yacDiskPattern, "yac-disk-pattern", "", prefix+cfg.whenSkipOSFalse("Disk path pattern for filtering (e.g., '/dev/sd[c-z]', empty=all disks)"))
 	suffix := "Disks to exclude from YAC auto-discovery (comma-separated; exact path, /dev basename, or alias like data2)"
 	if cfg.forDB {
@@ -179,23 +179,32 @@ func registerOSYACDiskGroupFlags(cmd *cobra.Command, cfg registerOSFlagsConfig) 
 }
 
 // registerYACModeFlag 显式启用 YAC（单节点 db/os 须传 --yac；targets>=2 时自动启用，亦可省略）。
+// usage 传空用默认文案；clean 等不做 targets 推断的子命令传定制文案（BUG-07）。
 func registerYACModeFlag(cmd *cobra.Command) {
-	cmd.Flags().BoolVar(&yacMode, "yac", false, "Enable YAC cluster mode (package ce gen; auto-enabled when targets >= 2)")
+	registerYACModeFlagUsage(cmd, "")
+}
+
+func registerYACModeFlagUsage(cmd *cobra.Command, usage string) {
+	if usage == "" {
+		usage = "Enable YAC cluster mode (package ce gen; auto-enabled when targets >= 2)"
+	}
+	cmd.Flags().BoolVar(&yacMode, "yac", false, usage)
 }
 
 // registerYACNetworkFlags 注册 db/standby 共用的 YAC 网络类 flag（包级变量与 db.go 一致）。
 // forStandby=true 时 help 强调 CE 备路径强制语义；disk-found-path 默认无尾斜杠。
 func registerYACNetworkFlags(cmd *cobra.Command, forStandby bool) {
 	if forStandby {
-		cmd.Flags().StringVar(&yacInterCIDR, "yac-inter-cidr", "", "YAC interconnect CIDR; also used as primary/standby replication network (required for CE standby path)")
-		cmd.Flags().StringVar(&yacPublicNetwork, "yac-public-network", "", "YAC public network CIDR (optional for CE path; inherit from primary toml if empty)")
-		cmd.Flags().StringSliceVar(&yacVIPs, "yac-vips", nil, "VIP list for yasboot config group gen; bare IP or ip/prefix; count must equal standby node count (required for CE path)")
+		cmd.Flags().StringVar(&yacInterCIDR, "yac-inter-cidr", "", "YAC interconnect CIDR; also used as primary/standby replication network (required for CE standby path; single suite only, no ':')")
+		cmd.Flags().StringVar(&yacPublicNetwork, "yac-public-network", "", "YAC public network CIDR (optional for CE path; inherit from primary toml if empty; single suite only, no ':')")
+		cmd.Flags().StringArrayVar(&yacVIPs, "yac-vips", nil, "VIP list for yasboot config group gen; bare IP or ip/prefix; count must equal standby node count (required for CE path; single suite only, no ':' between suites)")
+		cmd.Flags().StringVar(&yacScanName, "yac-scanname", "", "SCAN name for YAC (dns:name for DNS mode; single suite only, no ':' between suites)")
 		cmd.Flags().StringVar(&yacDiskFoundPath, "yac-disk-found-path", dbsteps.DefaultYACDiskFoundPath, "Disk found path for yasboot config group gen")
 		return
 	}
-	cmd.Flags().StringVar(&yacInterCIDR, "yac-inter-cidr", "", "YAC inter-connect CIDR (required for YAC)")
-	cmd.Flags().StringVar(&yacPublicNetwork, "yac-public-network", "", "YAC public network CIDR or interface (required for YAC)")
-	cmd.Flags().StringSliceVar(&yacVIPs, "yac-vips", nil, "VIP addresses for YAC (vip/scan mode; auto-generated if omitted; bare IP or ip/prefix)")
+	cmd.Flags().StringVar(&yacInterCIDR, "yac-inter-cidr", "", "YAC inter-connect CIDR (required for YAC; ':' separates suites, count must match --targets suites)")
+	cmd.Flags().StringVar(&yacPublicNetwork, "yac-public-network", "", "YAC public network CIDR or interface (required for YAC; ':' separates suites, count must match --targets suites)")
+	cmd.Flags().StringArrayVar(&yacVIPs, "yac-vips", nil, "VIP addresses for YAC (vip/scan mode; one per node, comma-separated within a suite and ':' between suites matching --targets; mandatory with ':' suites, no auto-generation; bare IP or ip/prefix)")
 	cmd.Flags().StringVar(&yacDiskFoundPath, "yac-disk-found-path", dbsteps.DefaultYACDiskFoundPath+"/", "Disk found path for yasboot package ce gen")
 }
 

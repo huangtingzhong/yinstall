@@ -13,6 +13,7 @@ import (
 	commonos "github.com/yinstall/internal/common/os"
 	"github.com/yinstall/internal/logging"
 	"github.com/yinstall/internal/runner"
+	ossteps "github.com/yinstall/internal/steps/os"
 )
 
 const (
@@ -88,48 +89,32 @@ func RunYACUdevDiskDiscovery(hosts []HostExec, params map[string]interface{}, lo
 		Message: fmt.Sprintf("hosts=%d root=%s arch_enable=%v excludes=%d", len(hosts), root, archEnable, len(excludes)),
 	})
 
-	perHost := make(map[string]yacAliasLayout, len(hosts))
-	for _, h := range hosts {
-		layout, source, err := discoverLayoutOnHost(h, root, fallbackMapper, excludes, logger)
-		if err != nil {
-			return fmt.Errorf("node %s: %w", h.Host, err)
+	// 多套 HA：逐套发现（套内一致；ref=套首节点；写回 _suites[k] 与主套全局键）
+	if groups := ossteps.SuiteHostsFromParams(params, c001HostNames(hosts)); len(groups) > 1 {
+		for k, g := range groups {
+			suiteHosts := c001HostsInSet(hosts, g)
+			if len(suiteHosts) == 0 {
+				continue
+			}
+			sys, data, arch, derr := discoverUdevDiskGroupsOnHosts(suiteHosts, root, fallbackMapper, archEnable, excludes, logger)
+			if derr != nil {
+				return fmt.Errorf("suite %d: %w", k+1, derr)
+			}
+			ossteps.UpdateSuiteDGParams(params, k, sys, data, arch)
+			logger.Info("Suite %d/%d discovery results: system=%s data=%s arch=%s", k+1, len(groups), sys, data, arch)
 		}
-		if len(layout.Sys) == 0 && len(layout.Data) == 0 {
-			return fmt.Errorf("node %s: no sys*/data* disks under %s (source=%s); ensure OS udev has created /dev/yfs links",
-				h.Host, root, source)
-		}
-		perHost[h.Host] = layout
-		logger.Info("Node %s: source=%s sys=%d data=%d arch=%d",
-			h.Host, source, len(layout.Sys), len(layout.Data), len(layout.Arch))
+		logger.ConsoleWithType(stepID, "YAC Udev Disk Discovery", firstHost, "success", "",
+			fmt.Sprintf("suites=%d", len(groups)), time.Duration(0))
+		return nil
 	}
 
-	if err := validateCrossNodeAliasLayouts(perHost); err != nil {
+	systemdg, datadg, archdg, err := discoverUdevDiskGroupsOnHosts(hosts, root, fallbackMapper, archEnable, excludes, logger)
+	if err != nil {
 		return err
 	}
-
-	ref := perHost[hosts[0].Host]
-	if err := validateSystemDiskCount(len(ref.Sys)); err != nil {
-		return err
-	}
-	if len(ref.Data) == 0 {
-		if len(excludes) > 0 {
-			return fmt.Errorf("no data disk aliases left after exclusions under %s (check --yac-exclude-disks)", root)
-		}
-		return fmt.Errorf("no data disk aliases found (expected data1 or more under %s)", root)
-	}
-
-	if err := verifyBlockDevicesOnAllHosts(hosts, ref, archEnable); err != nil {
-		return err
-	}
-
-	systemdg := generateDiskGroupParamFromPaths(diskGroupNameSystem, ref.Sys)
-	datadg := generateDiskGroupParamFromPaths(diskGroupNameData, ref.Data)
 	params["yac_systemdg"] = systemdg
 	params["yac_datadg"] = datadg
-
-	archdg := ""
-	if archEnable && len(ref.Arch) > 0 {
-		archdg = generateDiskGroupParamFromPaths(diskGroupNameArch, ref.Arch)
+	if archdg != "" {
 		params["yac_archdg"] = archdg
 	}
 
@@ -143,12 +128,57 @@ func RunYACUdevDiskDiscovery(hosts []HostExec, params map[string]interface{}, lo
 	logger.Debug(logging.LogEntry{
 		Host: firstHost, StepID: stepID, Level: "debug",
 		Phase:   "discover-done",
-		Message: fmt.Sprintf("systemdg_paths=%d datadg_paths=%d", len(ref.Sys), len(ref.Data)),
+		Message: fmt.Sprintf("systemdg_paths=%d datadg_paths=%d", strings.Count(systemdg, "/"), strings.Count(datadg, "/")),
 	})
 
 	logger.ConsoleWithType(stepID, "YAC Udev Disk Discovery", firstHost, "success", "",
-		fmt.Sprintf("system=%d data=%d", len(ref.Sys), len(ref.Data)), time.Duration(0))
+		fmt.Sprintf("system=%d data=%d", strings.Count(systemdg, "/"), strings.Count(datadg, "/")), time.Duration(0))
 	return nil
+}
+
+// discoverUdevDiskGroupsOnHosts 在给定主机集合（同一套或全员单套）上发现并校验磁盘组，返回三组盘路径串。
+// 单套/多套共用；多套时由调用方逐套调用并经 UpdateSuiteDGParams 写回。
+func discoverUdevDiskGroupsOnHosts(hosts []HostExec, root string, fallbackMapper, archEnable bool, excludes []string, logger *logging.Logger) (systemdg, datadg, archdg string, err error) {
+	perHost := make(map[string]yacAliasLayout, len(hosts))
+	for _, h := range hosts {
+		layout, source, derr := discoverLayoutOnHost(h, root, fallbackMapper, excludes, logger)
+		if derr != nil {
+			return "", "", "", fmt.Errorf("node %s: %w", h.Host, derr)
+		}
+		if len(layout.Sys) == 0 && len(layout.Data) == 0 {
+			return "", "", "", fmt.Errorf("node %s: no sys*/data* disks under %s (source=%s); ensure OS udev has created /dev/yfs links",
+				h.Host, root, source)
+		}
+		perHost[h.Host] = layout
+		logger.Info("Node %s: source=%s sys=%d data=%d arch=%d",
+			h.Host, source, len(layout.Sys), len(layout.Data), len(layout.Arch))
+	}
+
+	if verr := validateCrossNodeAliasLayouts(perHost); verr != nil {
+		return "", "", "", verr
+	}
+
+	ref := perHost[hosts[0].Host]
+	if serr := validateSystemDiskCount(len(ref.Sys)); serr != nil {
+		return "", "", "", serr
+	}
+	if len(ref.Data) == 0 {
+		if len(excludes) > 0 {
+			return "", "", "", fmt.Errorf("no data disk aliases left after exclusions under %s (check --yac-exclude-disks)", root)
+		}
+		return "", "", "", fmt.Errorf("no data disk aliases found (expected data1 or more under %s)", root)
+	}
+
+	if werr := verifyBlockDevicesOnAllHosts(hosts, ref, archEnable); werr != nil {
+		return "", "", "", werr
+	}
+
+	systemdg = generateDiskGroupParamFromPaths(diskGroupNameSystem, ref.Sys)
+	datadg = generateDiskGroupParamFromPaths(diskGroupNameData, ref.Data)
+	if archEnable && len(ref.Arch) > 0 {
+		archdg = generateDiskGroupParamFromPaths(diskGroupNameArch, ref.Arch)
+	}
+	return systemdg, datadg, archdg, nil
 }
 
 func discoverLayoutOnHost(h HostExec, yfsRoot string, fallbackMapper bool, excludes []string, logger *logging.Logger) (yacAliasLayout, string, error) {
@@ -373,16 +403,20 @@ func generateDiskGroupParamFromPaths(dgName string, paths []string) string {
 }
 
 // validateYACDiskGroupsExcludeDisks 若 diskgroup 仍含 --yac-exclude-disks 中的盘则失败（C-012 兜底）。
+// 多套 HA：遍历各套盘串（_suites 优先，主套全局键兜底，重复检查无害）。
 func validateYACDiskGroupsExcludeDisks(ctx *runner.StepContext) error {
 	excludes := commonos.ParseYACExcludeDisks(ctx.GetParamString("yac_exclude_disks", ""))
 	if len(excludes) == 0 {
 		return nil
 	}
-	for _, dgStr := range []string{
-		ctx.GetParamString("yac_systemdg", ""),
-		ctx.GetParamString("yac_datadg", ""),
-		ctx.GetParamString("yac_archdg", ""),
-	} {
+	var dgStrs []string
+	for _, key := range []string{"yac_systemdg", "yac_datadg", "yac_archdg"} {
+		if suites, ok := ctx.Params[key+"_suites"].([]string); ok {
+			dgStrs = append(dgStrs, suites...)
+		}
+		dgStrs = append(dgStrs, ctx.GetParamString(key, ""))
+	}
+	for _, dgStr := range dgStrs {
 		if dgStr == "" {
 			continue
 		}

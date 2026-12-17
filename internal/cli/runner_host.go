@@ -29,6 +29,23 @@ type ConnectivityResult struct {
 	NextStepIndex int
 }
 
+// buildTargetSuiteLookup 从 host_groups 参数构造 host → 套下标映射；无键返回 nil（单套现网）。
+func buildTargetSuiteLookup(params map[string]interface{}) map[string]int {
+	raw, _ := params["host_groups"].([]string)
+	if len(raw) == 0 {
+		return nil
+	}
+	lookup := make(map[string]int)
+	for i, seg := range raw {
+		for _, h := range strings.Split(seg, ",") {
+			if h = strings.TrimSpace(h); h != "" {
+				lookup[h] = i
+			}
+		}
+	}
+	return lookup
+}
+
 // RunConnectivityPhase 执行 Phase 1：连通性检查。
 // connectivityStep 为 B-001 或 R-001 等；stepIndex 为连通步在整体步骤列表中的序号。
 // 若 connectivityStep 为 nil，则仅建连（不执行 RunStep）并返回所有 target 的 HostInfo。
@@ -45,6 +62,7 @@ func RunConnectivityPhase(
 	progress *runner.StepProgress,
 ) (*ConnectivityResult, error) {
 	res := &ConnectivityResult{NextStepIndex: stepIndex}
+	suiteOf := buildTargetSuiteLookup(params)
 
 	if connectivityStep == nil {
 		// 无连通步：只建连，并探测 OSInfo 供装包/ISO 选择使用
@@ -65,7 +83,7 @@ func RunConnectivityPhase(
 				}
 				osInfo = commonos.DetectOSInfo(probeCtx)
 			}
-			res.HostInfos = append(res.HostInfos, &HostInfo{Host: target, Executor: executor, OSInfo: osInfo, TargetPlatform: platform})
+			res.HostInfos = append(res.HostInfos, &HostInfo{Host: target, Executor: executor, OSInfo: osInfo, TargetPlatform: platform, SuiteIndex: suiteOf[target]})
 		}
 		return res, nil
 	}
@@ -124,7 +142,9 @@ func RunConnectivityPhase(
 			return nil, fmt.Errorf("connectivity check failed for %s: %w", target, result.Error)
 		}
 
-		res.HostInfos = append(res.HostInfos, hostInfoFromConnectivityStep(target, executor, ctx))
+		hi := hostInfoFromConnectivityStep(target, executor, ctx)
+		hi.SuiteIndex = suiteOf[target]
+		res.HostInfos = append(res.HostInfos, hi)
 	}
 
 	if flags.Precheck && res.PrecheckFailed {
@@ -270,6 +290,10 @@ func RunPerHostStepsEx(
 		}
 		if id := connectivityIdentityForHost(info); len(id) > 0 {
 			hostResults["stress_connectivity_identity"] = id
+		}
+		// 多套 HA：注入本机套下标，供 per-host 步骤选套参数（单套不写，回落全局键）
+		if info.SuiteIndex >= 0 {
+			hostResults["host_suite_idx"] = info.SuiteIndex
 		}
 
 		for i, step := range perHostSteps {

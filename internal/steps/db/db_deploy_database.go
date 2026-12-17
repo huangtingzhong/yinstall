@@ -7,6 +7,7 @@ import (
 
 	commonos "github.com/yinstall/internal/common/os"
 	"github.com/yinstall/internal/runner"
+	ossteps "github.com/yinstall/internal/steps/os"
 )
 
 // stepDeployDatabase 部署数据库集群（yasboot cluster deploy）
@@ -58,7 +59,7 @@ func stepDeployDatabase() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-021: Deploy Database")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Deploy Database")
 			stageDir := ctx.GetParamString("db_stage_dir", "/home/yashan/install")
 			clusterName := ctx.GetParamString("db_cluster_name", "yashandb")
 			adminPassword := ctx.GetParamString("db_admin_password", "")
@@ -95,45 +96,22 @@ func stepDeployDatabase() *runner.Step {
 				}
 
 				// 2. Wipe shared disk headers (dd zero first 10MB) to clear YFS metadata
+				//（多套 HA：逐套从「套首节点」清——备套盘在主节点不可见）
 				if isYACMode {
-					systemdgStr := ctx.GetParamString("yac_systemdg", "")
-					datadgStr := ctx.GetParamString("yac_datadg", "")
-					archdgStr := ctx.GetParamString("yac_archdg", "")
-
-					var allDisks []string
-					for _, dgStr := range []string{systemdgStr, datadgStr, archdgStr} {
-						allDisks = append(allDisks, DiskPathListFromYACDG(dgStr)...)
-					}
-
-					seen := make(map[string]bool)
-					var uniqueDisks []string
-					for _, d := range allDisks {
-						if !seen[d] {
-							seen[d] = true
-							uniqueDisks = append(uniqueDisks, d)
-						}
-					}
-
-					if len(uniqueDisks) > 0 && len(ctx.TargetHosts) > 0 {
-						dbLogPhase(ctx, "wipe-disk-start", fmt.Sprintf("disks=%d", len(uniqueDisks)))
-						firstHost := ctx.TargetHosts[0]
-						firstHctx := ctx.ForHost(firstHost)
-						ctx.Logger.Info("Wiping YFS metadata on %d shared disks from node %s (shared disks only need one node)...", len(uniqueDisks), firstHost.Host)
-						for _, disk := range uniqueDisks {
-							if !commonos.IsSafeUnixBlockDevicePath(disk) {
-								ctx.Logger.Warn("  [%s] Skipping unsafe disk path for dd: %s", firstHost.Host, disk)
-								continue
+					if groups := ossteps.HostGroupsFromParams(ctx.Params); len(groups) > 1 {
+						for k := range groups {
+							var suiteDisks []string
+							for _, key := range []string{"yac_systemdg", "yac_datadg", "yac_archdg"} {
+								suiteDisks = append(suiteDisks, DiskPathListFromYACDG(ossteps.SuiteParamString(ctx.Params, key, k))...)
 							}
-							diskQ := commonos.ShellSingleQuote(disk)
-							ddCmd := fmt.Sprintf("dd if=/dev/zero of=%s bs=1M count=10 conv=notrunc 2>/dev/null", diskQ)
-							ddResult, _ := firstHctx.Execute(ddCmd, true)
-							if ddResult != nil && ddResult.GetExitCode() == 0 {
-								ctx.Logger.Info("  [%s] Wiped header: %s", firstHost.Host, disk)
-							} else {
-								ctx.Logger.Warn("  [%s] Failed to wipe %s", firstHost.Host, disk)
-							}
+							wipeDiskHeadersOnFirstHost(ctx, dedupeDiskPaths(suiteDisks), k)
 						}
-						dbLogPhase(ctx, "wipe-disk-done", fmt.Sprintf("disks=%d", len(uniqueDisks)))
+					} else {
+						var allDisks []string
+						for _, key := range []string{"yac_systemdg", "yac_datadg", "yac_archdg"} {
+							allDisks = append(allDisks, DiskPathListFromYACDG(ctx.GetParamString(key, ""))...)
+						}
+						wipeDiskHeadersOnFirstHost(ctx, dedupeDiskPaths(allDisks), -1)
 					}
 				}
 
@@ -355,4 +333,53 @@ func ensureConfigFileOwnership(ctx *runner.StepContext, filePath, targetUser str
 	}
 
 	return nil
+}
+
+// dedupeDiskPaths 去重保序。
+func dedupeDiskPaths(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, d := range in {
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// wipeDiskHeadersOnFirstHost 在套首节点（suiteIdx=-1 时全员首节点）dd 清盘头 YFS 元数据。
+// 共享盘只需单节点执行；多套 HA 下备套盘在主节点不可见，必须从各自套内节点发起。
+func wipeDiskHeadersOnFirstHost(ctx *runner.StepContext, disks []string, suiteIdx int) {
+	if len(disks) == 0 || len(ctx.TargetHosts) == 0 {
+		return
+	}
+	hosts := ctx.TargetHosts
+	label := "all nodes"
+	if suiteIdx >= 0 {
+		hosts = ossteps.SuiteTargetHosts(ctx, suiteIdx)
+		label = fmt.Sprintf("suite %d", suiteIdx+1)
+	}
+	if len(hosts) == 0 {
+		return
+	}
+	firstHost := hosts[0]
+	firstHctx := ctx.ForHost(firstHost)
+	dbLogPhase(ctx, "wipe-disk-start", fmt.Sprintf("disks=%d scope=%s", len(disks), label))
+	ctx.Logger.Info("Wiping YFS metadata on %d shared disks from node %s (%s; shared disks only need one node)...", len(disks), firstHost.Host, label)
+	for _, disk := range disks {
+		if !commonos.IsSafeUnixBlockDevicePath(disk) {
+			ctx.Logger.Warn("  [%s] Skipping unsafe disk path for dd: %s", firstHost.Host, disk)
+			continue
+		}
+		diskQ := commonos.ShellSingleQuote(disk)
+		ddCmd := fmt.Sprintf("dd if=/dev/zero of=%s bs=1M count=10 conv=notrunc 2>/dev/null", diskQ)
+		ddResult, _ := firstHctx.Execute(ddCmd, true)
+		if ddResult != nil && ddResult.GetExitCode() == 0 {
+			ctx.Logger.Info("  [%s] Wiped header: %s", firstHost.Host, disk)
+		} else {
+			ctx.Logger.Warn("  [%s] Failed to wipe %s", firstHost.Host, disk)
+		}
+	}
+	dbLogPhase(ctx, "wipe-disk-done", fmt.Sprintf("disks=%d scope=%s", len(disks), label))
 }

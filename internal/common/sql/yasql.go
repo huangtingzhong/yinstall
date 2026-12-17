@@ -347,7 +347,8 @@ func YasqlConnectHost(ctx *runner.StepContext) string {
 	if ctx == nil {
 		return ""
 	}
-	isYAC := ctx.GetParamBool("yac_mode", false) || len(ctx.TargetHosts) > 1
+	// A18：SE HA（多 host 非 YAC）不得因 len>1 误判 YAC；db/os 流程必写 yac_mode 参数
+	isYAC := ctx.GetParamBool("yac_mode", false)
 	accessMode := strings.ToLower(strings.TrimSpace(ctx.GetParamString("yac_access_mode", "vip")))
 
 	if isYAC && accessMode != "direct" {

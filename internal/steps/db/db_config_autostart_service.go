@@ -33,7 +33,7 @@ func stepConfigAutostartService() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-033: Configure Autostart Service")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Configure Autostart Service")
 			for _, th := range ctx.HostsToRun() {
 				hctx := ctx.ForHost(th)
 				beginPort := hctx.GetParamInt("db_begin_port", 1688)

@@ -25,7 +25,7 @@ func stepSetDirOwnership() *runner.Step {
 					if ctx.GetParamBool("db_skip_os", false) {
 						return fmt.Errorf("user %s does not exist (--skip-os: create the user first or run OS preparation without --skip-os)", user)
 					}
-					ctx.Logger.Info("C-006: user %s not found yet; skipping strict precheck (B-003 will create user before apply runs C-006)", user)
+					ctx.Logger.Info("%s: user %s not found yet; skipping strict precheck (B-003 will create the user first)", ctx.CurrentStepID, user)
 					return nil
 				}
 				return fmt.Errorf("user %s does not exist", user)
@@ -34,7 +34,7 @@ func stepSetDirOwnership() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-006: Set Directory Ownership")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Set Directory Ownership")
 			for _, th := range ctx.HostsToRun() {
 				hctx := ctx.ForHost(th)
 				user := hctx.GetParamString("os_user", "yashan")

@@ -78,7 +78,8 @@ func stepOpenFirewallPorts() *runner.Step {
 			}
 
 			yacMode := ctx.GetParamBool("yac_mode", false)
-			interCIDR := strings.TrimSpace(ctx.GetParamString("yac_inter_cidr", ""))
+			// 多套 HA：本机所在套的 inter 网段（异网段备机信任自己的网段而非主套）
+			interCIDR := strings.TrimSpace(SuiteParamString(ctx.Params, "yac_inter_cidr", HostSuiteIndex(ctx)))
 			if yacMode {
 				if interCIDR == "" {
 					ctx.Logger.Warn("YAC mode: yac_inter_cidr empty, skip trusted private-network allow")
@@ -128,7 +129,7 @@ func stepOpenFirewallPorts() *runner.Step {
 				}
 			}
 			yacMode := ctx.GetParamBool("yac_mode", false)
-			interCIDR := strings.TrimSpace(ctx.GetParamString("yac_inter_cidr", ""))
+			interCIDR := strings.TrimSpace(SuiteParamString(ctx.Params, "yac_inter_cidr", HostSuiteIndex(ctx)))
 			if yacMode && interCIDR != "" {
 				ok, err := trustedSourcePresent(ctx, interCIDR)
 				if err != nil {
@@ -187,9 +188,9 @@ func listFirewallPublicPorts(ctx *runner.StepContext) ([]string, error) {
 	return strings.Fields(strings.TrimSpace(result.GetStdout())), nil
 }
 
-// publicNetworkAlreadyTrusted 若 yac_public_network 已在 trusted sources 中则无需再开 public 端口。
+// publicNetworkAlreadyTrusted 若 yac_public_network（多套 HA：本机所在套）已在 trusted sources 中则无需再开 public 端口。
 func publicNetworkAlreadyTrusted(ctx *runner.StepContext) (bool, string, error) {
-	pub := strings.TrimSpace(ctx.GetParamString("yac_public_network", ""))
+	pub := strings.TrimSpace(SuiteParamString(ctx.Params, "yac_public_network", HostSuiteIndex(ctx)))
 	if pub == "" {
 		return false, "", nil
 	}

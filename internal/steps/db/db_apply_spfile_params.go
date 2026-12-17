@@ -16,7 +16,7 @@ func stepApplySpfileParams() *runner.Step {
 		Tags:        []string{"db", "config", "spfile"},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-026: Apply SPFILE Parameters")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Apply SPFILE Parameters")
 			spec := strings.TrimSpace(ctx.GetParamString("db_spfile_params", ""))
 			if spec == "" {
 				ctx.Logger.Info("No --db-spfile-params specified, skipping SPFILE parameter changes")
@@ -54,7 +54,7 @@ func stepApplySpfileParams() *runner.Step {
 			}
 
 			hctx.Logger.Info("SPFILE parameters applied successfully")
-			hctx.Logger.Info("Note: SPFILE changes take effect after C-030 cluster restart")
+			hctx.Logger.Info("Note: SPFILE changes take effect after %s cluster restart", StepIDByName("Restart Database"))
 			return nil
 		},
 	}

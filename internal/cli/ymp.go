@@ -134,6 +134,8 @@ func runYMP(cmd *cobra.Command, args []string) error {
 	} else {
 		flags.Local = false
 	}
+	// ymp 无套语义：':' 与 ',' 统一按 ',' 展开保序。
+	flags.Targets = FlattenTargetFlags(flags.Targets)
 
 	// 校验数据库模式
 	if ympDBMode != "yashandb" && ympDBMode != "mysql" {

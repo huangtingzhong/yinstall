@@ -30,7 +30,7 @@ func stepTuneYfsParams() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-019: Tune YFS Parameters")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Tune YFS Parameters")
 			stageDir := ctx.GetParamString("db_stage_dir", "/home/yashan/install")
 			clusterName := ctx.GetParamString("db_cluster_name", "yashandb")
 			configPath := path.Join(stageDir, clusterName+".toml")

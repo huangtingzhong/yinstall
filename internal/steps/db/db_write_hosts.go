@@ -35,7 +35,7 @@ func stepWriteHosts() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-010: Write Cluster Hosts")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Write Cluster Hosts")
 			hosts := ctx.HostsToRun()
 			accessMode := ctx.GetParamString("yac_access_mode", "vip")
 

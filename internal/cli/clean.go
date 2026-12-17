@@ -52,7 +52,10 @@ Supported cleanup types:
         If detach cannot run, the step fails (avoids ghost hosts) unless --skip-cluster-detach.
         Use --skip-cluster-detach for local-only wipe; primary targets require --force-clean-primary.
   - ycm: Clean YCM installation. Non-default --ycm-port infers /opt/ycm_<port>/ycm when --ycm-home and --ycm-install-dir not set.
-  - ymp: Clean YMP installation. Non-default --ymp-port infers /opt/ymp_<port> when --ymp-home not set.`,
+  - ymp: Clean YMP installation. Non-default --ymp-port infers /opt/ymp_<port> when --ymp-home not set.
+
+YAC note: cleanup does NOT auto-enable YAC mode from multiple targets (-t a,b may be several standalone SE
+hosts); pass --yac explicitly for shared-disk/VIP cleanup, otherwise shared disks and VIPs are left behind.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -76,17 +79,20 @@ Supported cleanup types:
 				globalFlags.Targets = []string{"localhost"}
 			}
 
-			// 解析 targets：支持逗号分隔的 IPs
+			// 解析 targets：冒号多套（第 1 套主、其后备）；清理顺序为备套先、主套后；单套与现网一致。
+			targetGroups, perr := ParseColonGroups(globalFlags.Targets)
+			if perr != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", perr)
+				return perr
+			}
 			var parsedTargets []string
-			for _, target := range globalFlags.Targets {
-				// 按逗号切分并去除空白
-				ips := strings.Split(target, ",")
-				for _, ip := range ips {
-					ip = strings.TrimSpace(ip)
-					if ip != "" {
-						parsedTargets = append(parsedTargets, ip)
-					}
+			if len(targetGroups) > 1 {
+				for _, g := range targetGroups[1:] {
+					parsedTargets = append(parsedTargets, g...)
 				}
+				parsedTargets = append(parsedTargets, targetGroups[0]...)
+			} else if len(targetGroups) == 1 {
+				parsedTargets = targetGroups[0]
 			}
 
 			if len(parsedTargets) == 0 {
@@ -184,6 +190,9 @@ Supported cleanup types:
 			params["ymp_user"] = ympUser
 			params["clean_yac_disks"] = cleanYACDisks
 			if cleanType == "db" {
+				if !yacMode && len(parsedTargets) >= 2 {
+					logger.Warn("clean: %d targets without --yac; if they belong to one YAC cluster, add --yac or shared disks/VIPs will not be cleaned", len(parsedTargets))
+				}
 				params["yac_mode"] = yacMode
 				params["db_begin_port"] = dbCleanPort
 				params["db_stage_dir"] = dbCleanStageDir
@@ -208,7 +217,7 @@ Supported cleanup types:
 				}
 			}()
 
-			progress := runner.NewStepProgress(runner.CountNonOptionalSteps(steps))
+			progress := runner.NewStepProgress(len(steps)) // BUG-09：分母=最终列表全长（冻结）
 			logger.Info("======== %s cleanup on %d target(s) ========", strings.ToUpper(cleanType), len(hostInfos))
 
 			phaseResult := RunPerHostStepsEx(steps, hostInfos, params, globalFlags, logger, 0, progress.Total(), nil, nil, progress)
@@ -241,7 +250,7 @@ Supported cleanup types:
 	cmd.Flags().BoolVar(&forceCleanPrimary, "force-clean-primary", false, "Allow cleaning a primary target (skips node remove; local wipe only — dangerous). If yasboot env/OM is missing, detach is skipped and local wipe continues")
 	cmd.Flags().StringVar(&dbCleanPrimaryIP, "primary-ip", "", "Optional primary IP hint for detach logs/validation (not required; status auto-detects)")
 	cmd.Flags().StringVar(&cleanYACDisks, "clean-yac-disks", "", "Clean YAC shared disks: 'auto' to query via ycsctl, or comma-separated paths like '/dev/mapper/sys1,/dev/mapper/sys2'")
-	registerYACModeFlag(cmd)
+	registerYACModeFlagUsage(cmd, "Enable YAC cluster mode cleanup (shared disks + VIPs); NOT auto-enabled from multiple targets - pass explicitly for YAC clusters")
 	cmd.Flags().IntVar(&dbCleanPort, "db-port", 1688, "Database begin port (for DB cleanup): like yinstall db, non-default port infers yasdb_home/data/log_* and cluster name unless paths explicitly set")
 
 	// YCM 专用 flags

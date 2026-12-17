@@ -21,7 +21,7 @@ func stepShowClusterStatus() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-034: Show Cluster Status")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Show Cluster Status")
 			firstHost := ctx.HostsToRun()[0]
 			hctx := ctx.ForHost(firstHost)
 

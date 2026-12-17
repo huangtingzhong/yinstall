@@ -441,7 +441,10 @@ func printDBInstallSummary(ctx *runner.StepContext, hctx *runner.StepContext, st
 	clusterName := hctx.GetParamString("db_cluster_name", "yashandb")
 	beginPort := hctx.GetParamInt("db_begin_port", 1688)
 	osUser := hctx.GetParamString("os_user", "yashan")
-	isYAC := hctx.GetParamBool("yac_mode", false) || len(ctx.HostsToRun()) > 1
+	// A18：仅看 yac_mode；A9：HA 拓扑按 yac_mode/db_want_ha/host_groups 区分（SE HA 不再误标 YAC）
+	isYAC := hctx.GetParamBool("yac_mode", false)
+	wantHA := hctx.GetParamBool("db_want_ha", false)
+	groupCount := len(hctx.GetParamStringSlice("host_groups"))
 	connectHost := commonsql.YasqlConnectHost(hctx)
 	if connectHost == "" {
 		connectHost = strings.TrimSpace(hctx.Executor.Host())
@@ -472,8 +475,12 @@ func printDBInstallSummary(ctx *runner.StepContext, hctx *runner.StepContext, st
 
 	notice(fmt.Sprintf("========== YashanDB Install Summary (%s) ==========", dbSummaryHostLabel(ctx, primaryHost)))
 	notice("[Deployment]")
-	if isYAC {
+	if isYAC && wantHA && groupCount > 1 {
+		notice(fmt.Sprintf("  mode=YAC HA  groups=%d  nodes=%d  cluster=%s  port=%d", groupCount, len(ctx.HostsToRun()), clusterName, beginPort))
+	} else if isYAC {
 		notice(fmt.Sprintf("  mode=YAC  nodes=%d  cluster=%s  port=%d", len(ctx.HostsToRun()), clusterName, beginPort))
+	} else if wantHA {
+		notice(fmt.Sprintf("  mode=SE HA  nodes=%d (1 primary + %d standby)  cluster=%s  port=%d", len(ctx.HostsToRun()), len(ctx.HostsToRun())-1, clusterName, beginPort))
 	} else {
 		notice(fmt.Sprintf("  mode=standalone  cluster=%s  port=%d", clusterName, beginPort))
 	}

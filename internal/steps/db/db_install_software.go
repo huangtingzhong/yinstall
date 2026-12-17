@@ -3,6 +3,7 @@ package db
 import (
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 
 	commonos "github.com/yinstall/internal/common/os"
@@ -132,7 +133,7 @@ func stepInstallSoftware() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-020: Install Software")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Install Software")
 			stageDir := ctx.GetParamString("db_stage_dir", "/home/yashan/install")
 			depsPackage := ctx.GetParamString("db_deps_package", "")
 			user := ctx.GetParamString("os_user", "yashan")
@@ -169,6 +170,8 @@ func stepInstallSoftware() *runner.Step {
 			}
 			if skipInstall {
 				ctx.Logger.Info("Skipping yasboot package install (home already matches stage version)")
+				// K6：幂等续跑路径同样执行 libssl/libcrypto 兜底（lib/ 仍可能缺软链）
+				RunLibsslFallbackAllHosts(ctx, user, clusterName)
 				return nil
 			}
 
@@ -242,6 +245,9 @@ func stepInstallSoftware() *runner.Step {
 			}
 			dbLogPhase(ctx, "install-done", "yasboot package install completed")
 
+			// K6：安装后对每台主机执行 libssl/libcrypto 幂等兜底（OL8 无系统 OpenSSL3 场景）
+			RunLibsslFallbackAllHosts(ctx, user, clusterName)
+
 			ctx.Logger.Info("Software installation completed successfully")
 			if len(ctx.TargetHosts) > 1 {
 				ctx.Logger.Info("Software has been distributed to all %d nodes", len(ctx.TargetHosts))
@@ -268,6 +274,156 @@ func stepInstallSoftware() *runner.Step {
 			return nil
 		},
 	}
+}
+
+// libsslFallbackLibs 兜底库名（OpenSSL 3；23.5.6.100 起 lib/libcurl.so 依赖，
+// 系统无 OpenSSL3 的发行版如 OL8 会因搜不到而 YAS-00509）。
+var libsslFallbackLibs = []string{"libssl.so.3", "libcrypto.so.3"}
+
+// LibsslFallbackAction 依据三项探测结果返回单库兜底动作（K6，纯函数供单测与接线共用）：
+// "have"=lib/ 已存在跳过；"system"=系统 ldconfig 可解析跳过；
+// "symlink"=用捆绑 third/openssl 副本补相对软链；"warn"=全无仅告警（不阻塞安装）。
+func LibsslFallbackAction(libHas, sysHas, bundledHas bool) string {
+	switch {
+	case libHas:
+		return "have"
+	case sysHas:
+		return "system"
+	case bundledHas:
+		return "symlink"
+	default:
+		return "warn"
+	}
+}
+
+// LibsslSymlinkCmd 构造在 $YASDB_HOME/lib 内创建指向 third/openssl 副本的相对软链命令
+// （ln -sf 幂等；相对目标与产品自身 lib/libcurl.so 软链同款惯用法）。
+func LibsslSymlinkCmd(home, lib string) string {
+	return fmt.Sprintf("ln -sf ../third/openssl/%s %s", lib, commonos.ShellSingleQuote(path.Join(home, "lib", lib)))
+}
+
+// EnsureLibsslFallbackOnHost 在单台主机上执行 libssl/libcrypto 幂等兜底（K6）：
+// home 经 ~/.yasboot/<cluster>_yasdb_home 实测发现（禁止写死路径）；
+// 逐库判定 have/system/symlink/warn；任何失败仅 Warn 不阻塞（保留 yasdb 报错语义）。
+func EnsureLibsslFallbackOnHost(ctx *runner.StepContext, user, clusterName string) {
+	home, ok := yasdbHomeForCluster(ctx, user, clusterName)
+	if !ok {
+		return
+	}
+
+	var linked, present, system, missing int
+	for _, lib := range libsslFallbackLibs {
+		libHas := remoteTestExists(ctx, path.Join(home, "lib", lib))
+		sysHas := false
+		bundledHas := false
+		if !libHas {
+			grepRe := strings.ReplaceAll(lib, ".", `\.`)
+			cmd := fmt.Sprintf("ldconfig -p 2>/dev/null | grep -Eq %q", grepRe+"([^0-9]|$)")
+			if r, _ := ctx.Execute(cmd, false); r != nil && r.GetExitCode() == 0 {
+				sysHas = true
+			}
+		}
+		if !libHas && !sysHas {
+			bundledHas = remoteTestExists(ctx, path.Join(home, "third", "openssl", lib))
+		}
+		switch LibsslFallbackAction(libHas, sysHas, bundledHas) {
+		case "have":
+			present++
+			ctx.Logger.Info("libssl fallback: %s already present in %s/lib on %s", lib, home, ctx.Executor.Host())
+		case "system":
+			system++
+			ctx.Logger.Info("libssl fallback: %s resolvable from system paths on %s; bundled copy not needed", lib, ctx.Executor.Host())
+		case "symlink":
+			// 可选命令：Execute + 手工判码（ExecuteWithCheck 失败会打 Error Exit 终端横幅，与 Warn 不阻塞语义冲突）
+			if r, _ := ctx.Execute(LibsslSymlinkCmd(home, lib), true); r == nil || r.GetExitCode() != 0 {
+				missing++
+				ctx.Logger.Warn("libssl fallback: failed to link %s on %s; manual fix: cd %s/lib && ln -sf ../third/openssl/%s .", lib, ctx.Executor.Host(), home, lib)
+				continue
+			}
+			linked++
+			ctx.Logger.Info("libssl fallback: linked %s/lib/%s -> third/openssl/%s on %s", home, lib, lib, ctx.Executor.Host())
+		default:
+			missing++
+			ctx.Logger.Warn("libssl fallback: %s unavailable on %s (neither system nor bundled third/openssl); instance start may fail with YAS-00509; manual fix: install OpenSSL 3 or copy the library into %s/lib", lib, ctx.Executor.Host(), home)
+		}
+	}
+	ctx.Logger.Info("libssl fallback summary on %s: linked=%d present=%d system=%d missing=%d", ctx.Executor.Host(), linked, present, system, missing)
+}
+
+// remoteTestExists 只读探测远端路径存在性。
+func remoteTestExists(ctx *runner.StepContext, p string) bool {
+	res, _ := ctx.Execute(fmt.Sprintf("test -e %s", commonos.ShellSingleQuote(p)), false)
+	return res != nil && res.GetExitCode() == 0
+}
+
+// yasdbHomeForCluster 实测发现当前主机的 yasdb home（readlink ~/.yasboot/<cluster>_yasdb_home）。
+// [ -e ] && 前置守卫：GNU readlink -f 对尾组件缺失仍 exit 0 并回显路径本身，会误判 home。
+func yasdbHomeForCluster(ctx *runner.StepContext, user, clusterName string) (string, bool) {
+	homeDir, err := commonos.GetUserHomeDir(ctx, user)
+	if err != nil {
+		ctx.Logger.Warn("libssl fallback: cannot resolve %s home dir on %s: %v; skip", user, ctx.Executor.Host(), err)
+		return "", false
+	}
+	homeLink := commonos.ShellSingleQuote(path.Join(homeDir, ".yasboot", clusterName+"_yasdb_home"))
+	res, _ := ctx.Execute(fmt.Sprintf("[ -e %s ] && readlink -f %s 2>/dev/null", homeLink, homeLink), false)
+	if res == nil || res.GetExitCode() != 0 {
+		ctx.Logger.Warn("libssl fallback: yasdb home link not found on %s (cluster %s not installed?); skip", ctx.Executor.Host(), clusterName)
+		return "", false
+	}
+	home := strings.TrimSpace(res.GetStdout())
+	if home == "" {
+		ctx.Logger.Warn("libssl fallback: empty yasdb home on %s; skip", ctx.Executor.Host())
+		return "", false
+	}
+	return home, true
+}
+
+// RunLibsslFallbackOnTargets 对显式主机集合执行 libssl/libcrypto 兜底并做解析校验（BUG-11：
+// standby 域 ctx.TargetHosts 恒空，必须显式传入备机集合）。任一主机校验失败返回 error（带手工命令），
+// 把失效暴露点从 E-013 提前到 E-012。
+func RunLibsslFallbackOnTargets(ctx *runner.StepContext, hosts []runner.TargetHost, user, clusterName string) error {
+	dbLogPhase(ctx, "libssl-fallback-start", fmt.Sprintf("hosts=%d", len(hosts)))
+	for _, th := range hosts {
+		hctx := ctx.ForHost(th)
+		EnsureLibsslFallbackOnHost(hctx, user, clusterName)
+		home, ok := yasdbHomeForCluster(hctx, user, clusterName)
+		if !ok {
+			return fmt.Errorf("libssl fallback: cannot locate yasdb home on host %s; manual fix: check ~/.yasboot/%s_yasdb_home", th.Host, clusterName)
+		}
+		libDir := path.Join(home, "lib")
+		curlQ := commonos.ShellSingleQuote(path.Join(libDir, "libcurl.so"))
+		verify := fmt.Sprintf(`if [ -e %s ]; then LD_LIBRARY_PATH=%s ldd %s 2>/dev/null | grep -c "not found"; else echo 0; fi`,
+			curlQ, commonos.ShellSingleQuote(libDir), curlQ)
+		res, _ := hctx.Execute(verify, false)
+		if res == nil {
+			return fmt.Errorf("libssl fallback verification could not run on %s (no command result); manual fix: cd %s/lib && ln -sf ../third/openssl/libssl.so.3 . && ln -sf ../third/openssl/libcrypto.so.3 . (or install OpenSSL 3)", th.Host, home)
+		}
+		cnt, perr := strconv.Atoi(strings.TrimSpace(res.GetStdout()))
+		if perr != nil {
+			return fmt.Errorf("libssl fallback verification could not run on %s (unparsable output); manual fix: cd %s/lib && ln -sf ../third/openssl/libssl.so.3 . && ln -sf ../third/openssl/libcrypto.so.3 . (or install OpenSSL 3)", th.Host, home)
+		}
+		if cnt != 0 {
+			return fmt.Errorf("libssl fallback verification failed on %s: %d unresolved libraries via %s/lib/libcurl.so; manual fix: cd %s/lib && ln -sf ../third/openssl/libssl.so.3 . && ln -sf ../third/openssl/libcrypto.so.3 . (or install OpenSSL 3)",
+				th.Host, cnt, home, home)
+		}
+		hctx.Logger.Info("libssl fallback verified on %s (libcurl dependencies resolve)", th.Host)
+	}
+	dbLogPhase(ctx, "libssl-fallback-done", fmt.Sprintf("hosts=%d", len(hosts)))
+	return nil
+}
+
+// RunLibsslFallbackAllHosts 对 ctx.TargetHosts 逐台无条件执行兜底（db C-022 路径；空回退当前 executor）。
+// db 域保持 K6 既有语义：仅 Ensure（Warn 不阻塞），不做 verify、不因单台异常中断其余主机（审查 I-1）。
+func RunLibsslFallbackAllHosts(ctx *runner.StepContext, user, clusterName string) {
+	hosts := ctx.TargetHosts
+	if len(hosts) == 0 {
+		hosts = []runner.TargetHost{{Host: ctx.Executor.Host(), Executor: ctx.Executor}}
+	}
+	dbLogPhase(ctx, "libssl-fallback-start", fmt.Sprintf("hosts=%d", len(hosts)))
+	for _, th := range hosts {
+		EnsureLibsslFallbackOnHost(ctx.ForHost(th), user, clusterName)
+	}
+	dbLogPhase(ctx, "libssl-fallback-done", fmt.Sprintf("hosts=%d", len(hosts)))
 }
 
 // softwareHomeMatchesStage 比较 yasdb_home 链接目标/yasql -V 与 stage 包版本是否一致。

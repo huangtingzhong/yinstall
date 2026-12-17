@@ -57,6 +57,8 @@ type YACCeGenParams struct {
 	ScanName                                                string
 	VIPs                                                    []string
 	DiskFoundPath, SystemDisks, DataDisks                   string
+	// YAC HA（-t 多套）：Group=套数(>=2)、StandbyNode=备套节点数；0 值不输出（单集群现网行为不变）
+	Group, StandbyNode int
 }
 
 // ReplicaPort 返回主备复制监听端口：单机 beginPort+1，YAC beginPort+2（与官方网络准备一致）。
@@ -141,6 +143,10 @@ func BuildYACCeGenCommand(p YACCeGenParams) string {
 			p.InterCIDR, p.PublicNetwork, vipStr,
 			p.DiskFoundPath,
 			p.SystemDisks, p.DataDisks)
+	}
+	// YAC HA：追加 --group/--standby-node（由 -t 多套推导；gen 只吃主套 VIP/盘/网段，备套走安装期 patch）
+	if p.Group >= 2 && p.StandbyNode >= 1 {
+		cmd += fmt.Sprintf(" \\\n--group %d \\\n--standby-node %d", p.Group, p.StandbyNode)
 	}
 	return AppendReplicaCIDRFlag(cmd, p.ReplicaCIDR)
 }

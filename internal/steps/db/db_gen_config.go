@@ -290,21 +290,69 @@ func parseShmSysctlFromHost(ctx *runner.StepContext) (shmmax, shmall int64, err 
 	return shmmax, shmall, nil
 }
 
+// SEGenCommandParams package se gen 命令参数（SE 单机与 SE HA 共用；SE HA 传逗号 IP 串与 nodeCount=套数）。
+type SEGenCommandParams struct {
+	StageDir, YasbootPath, ClusterName, User, Password, IPs string
+	SSHPort, BeginPort, MemoryPercent, NodeCount            int
+	InstallPath, DataPath, LogPath                          string
+	DBMode, ReplicaCIDR, ExtraArgs                          string
+	EnablePluggable                                         bool
+}
+
+// BuildSEGenCommand 组装 yasboot package se gen 命令串（纯函数，供单测与 gen 步共用；密码按 Shell 规则转义）。
+func BuildSEGenCommand(p SEGenCommandParams) string {
+	genCmd := fmt.Sprintf(`cd %s && %s package se gen --cluster %s --recommend-param \
+-u %s -p %s --ip %s --port %d \
+--install-path %s \
+--data-path %s \
+--log-path %s \
+--begin-port %d \
+--memory-limit %d \
+--node %d`,
+		p.StageDir, p.YasbootPath, p.ClusterName,
+		p.User, commonos.ShellSingleQuote(p.Password), p.IPs, p.SSHPort,
+		p.InstallPath, p.DataPath, p.LogPath,
+		p.BeginPort, p.MemoryPercent, p.NodeCount)
+	if p.DBMode == "mysql" {
+		genCmd += " \\\n--mode mysql"
+	}
+	if p.EnablePluggable {
+		genCmd += " \\\n--enable-pluggable-database"
+	}
+	genCmd = AppendReplicaCIDRFlag(genCmd, p.ReplicaCIDR)
+	genCmd = AppendYasbootGenExtraArgs(genCmd, p.ExtraArgs)
+	return genCmd
+}
+
 func genStandaloneConfig(ctx *runner.StepContext, yasbootPath, clusterName, user, password, installPath, dataPath, logPath string, beginPort int) error {
 	stageDir := ctx.GetParamString("db_stage_dir", "/home/yashan/install")
 	memoryPercent := ctx.GetParamInt("db_memory_percent", 50)
 	dbMode := ctx.GetParamString("db_mode", "")
 
-	// 单机：取本机首个 IP（hostname -I）
-	result, _ := ctx.Execute("hostname -I | awk '{print $1}'", false)
-	ip := "127.0.0.1"
-	if result != nil && result.GetStdout() != "" {
-		ip = strings.TrimSpace(result.GetStdout())
+	// SE HA（-t 多套、非 YAC）：--ip 用展平 IP、--node=套数（一主 N 备单组多 role，§13.3.3）
+	nodeCount := ctx.GetParamInt("se_ha_node_count", 1)
+	ip := ""
+	if nodeCount > 1 {
+		flatIPs := ctx.GetParamStringSlice("target_ips")
+		if len(flatIPs) >= nodeCount {
+			ip = strings.Join(flatIPs, ",")
+		}
+	}
+	if ip == "" {
+		// 单机：取本机首个 IP（hostname -I）
+		result, _ := ctx.Execute("hostname -I | awk '{print $1}'", false)
+		ip = "127.0.0.1"
+		if result != nil && result.GetStdout() != "" {
+			ip = strings.TrimSpace(result.GetStdout())
+		}
 	}
 
 	ctx.Logger.Info("Generating standalone configuration...")
 	ctx.Logger.Info("  Cluster: %s", clusterName)
 	ctx.Logger.Info("  IP: %s", ip)
+	if nodeCount > 1 {
+		ctx.Logger.Info("  SE HA: node=%d (1 primary + %d standby)", nodeCount, nodeCount-1)
+	}
 	ctx.Logger.Info("  Install path: %s", installPath)
 	ctx.Logger.Info("  Data path: %s", dataPath)
 	ctx.Logger.Info("  Log path: %s", logPath)
@@ -320,28 +368,6 @@ func genStandaloneConfig(ctx *runner.StepContext, yasbootPath, clusterName, user
 		ctx.Logger.Info("  db_replica_cidr: %s; expected replication port %d", replicaCIDR, ReplicaPort(beginPort, false))
 	}
 
-	// 组装 package se gen（以产品用户执行；密码已按 Shell 规则转义）
-	genCmd := fmt.Sprintf(`cd %s && %s package se gen --cluster %s --recommend-param \
--u %s -p %s --ip %s --port %d \
---install-path %s \
---data-path %s \
---log-path %s \
---begin-port %d \
---memory-limit %d \
---node 1`,
-		stageDir, yasbootPath, clusterName,
-		user, commonos.ShellSingleQuote(password), ip, ctx.YasbootRemoteSSHPort(22),
-		installPath, dataPath, logPath,
-		beginPort, memoryPercent)
-
-	if dbMode == "mysql" {
-		genCmd += " \\\n--mode mysql"
-	}
-	if ctx.GetParamBool("db_enable_pluggable", false) {
-		genCmd += " \\\n--enable-pluggable-database"
-	}
-	genCmd = AppendReplicaCIDRFlag(genCmd, replicaCIDR)
-
 	extra := ctx.GetParamString(ParamYasbootGenExtraArgs, "")
 	if replicaCIDR != "" {
 		if strings.Contains(extra, "replica-cidr") {
@@ -349,7 +375,16 @@ func genStandaloneConfig(ctx *runner.StepContext, yasbootPath, clusterName, user
 		}
 		extra = stripYasbootFlag(extra, "replica-cidr")
 	}
-	genCmd = AppendYasbootGenExtraArgs(genCmd, extra)
+
+	// 组装 package se gen（以产品用户执行；密码已按 Shell 规则转义）
+	genCmd := BuildSEGenCommand(SEGenCommandParams{
+		StageDir: stageDir, YasbootPath: yasbootPath, ClusterName: clusterName,
+		User: user, Password: password, IPs: ip, SSHPort: ctx.YasbootRemoteSSHPort(22),
+		BeginPort: beginPort, MemoryPercent: memoryPercent, NodeCount: nodeCount,
+		InstallPath: installPath, DataPath: dataPath, LogPath: logPath,
+		DBMode: dbMode, ReplicaCIDR: replicaCIDR, ExtraArgs: extra,
+		EnablePluggable: ctx.GetParamBool("db_enable_pluggable", false),
+	})
 	if strings.TrimSpace(extra) != "" {
 		ctx.Logger.Info("yasboot package se gen: appending extra args: %s", strings.TrimSpace(extra))
 	}
@@ -423,10 +458,20 @@ func genYACConfig(ctx *runner.StepContext, yasbootPath, clusterName, user, passw
 		}
 	}
 
-	// CE 主备集群：--node 表示主集群实例数，--standby-node 表示备集群实例数，
-	// --group>=2；此时不能用 len(targets) 填 --node（否则与 extra 中的 --node 冲突，且语义错误）。
+	// YAC HA（-t 多套）：--node=主套节点数、--group=套数、--standby-node=备套节点数（§4.3，§13.3 探针）；
+	// gen 只吃主套 VIP/盘/网段（params 全局键已归一为主套），备套字段走安装期 patch 步骤。
+	wantHA := ctx.GetParamBool("db_want_ha", false)
+	groupCount := ctx.GetParamInt("yac_group_count", 0)
+	standbyNodeCount := ctx.GetParamInt("yac_standby_node_count", 0)
+	if wantHA && groupCount >= 2 {
+		nodeCount = ctx.GetParamInt("yac_primary_node_count", nodeCount)
+		ctx.Logger.Info("YAC HA gen: --node %d --group %d --standby-node %d (derived from --targets suites)", nodeCount, groupCount, standbyNodeCount)
+	}
+
+	// CE 主备集群（extra 驱动，仅限无 ':' 的 A14 旧路径）：--node 表示主集群实例数，
+	// --standby-node 表示备集群实例数，--group>=2；此时不能用 len(targets) 填 --node。
 	extraEarly := ctx.GetParamString(ParamYasbootGenExtraArgs, "")
-	if yacCeHAPrimaryStandbyExtra(extraEarly) {
+	if !wantHA && yacCeHAPrimaryStandbyExtra(extraEarly) {
 		if n, ok := parseYasbootIntFlag(extraEarly, "node"); ok && n > 0 {
 			nodeCount = n
 		} else {
@@ -478,6 +523,8 @@ func genYACConfig(ctx *runner.StepContext, yasbootPath, clusterName, user, passw
 		DiskFoundPath: diskFoundPath,
 		SystemDisks:   systemDisks,
 		DataDisks:     dataDisks,
+		Group:         groupCount,
+		StandbyNode:   standbyNodeCount,
 	})
 
 	extra := ctx.GetParamString(ParamYasbootGenExtraArgs, "")
@@ -530,8 +577,8 @@ func genYACConfig(ctx *runner.StepContext, yasbootPath, clusterName, user, passw
 	return nil
 }
 
-// ParseYACDiskGroup 解析盘参数：推荐 `/dev/a,/dev/b`；兼容旧 `role:/dev/a,/dev/b`；空串返回 nil,nil。
-// Name 为可选 legacy 标签；yasboot 只用盘路径，运行时 YFS 组名固定 SYSTEM / DG0。
+// ParseYACDiskGroup 解析盘参数：纯路径列表 `/dev/a,/dev/b`；legacy `role:/dev/...` 已删除（Error）；空串返回 nil,nil。
+// Name 为保留字段恒空；yasboot 只用盘路径，运行时 YFS 组名固定 SYSTEM / DG0。
 func ParseYACDiskGroup(config string) (*DiskGroupInfo, error) {
 	name, disks, err := splitYACDiskGroupSpec(config)
 	if err != nil {
@@ -543,24 +590,16 @@ func ParseYACDiskGroup(config string) (*DiskGroupInfo, error) {
 	return &DiskGroupInfo{Name: name, Disks: disks}, nil
 }
 
-// splitYACDiskGroupSpec 与 OS 侧语义一致（path-only + legacy role:）。
+// splitYACDiskGroupSpec 与 OS 侧语义一致（path-only；含 ':' 即 Error，套间 ':' 由 CLI 层先行拆分）。
 func splitYACDiskGroupSpec(config string) (name string, disks []string, err error) {
 	config = strings.TrimSpace(config)
 	if config == "" {
 		return "", nil, nil
 	}
-	diskPart := config
-	if idx := strings.Index(config, ":"); idx > 0 {
-		role := strings.TrimSpace(config[:idx])
-		rest := strings.TrimSpace(config[idx+1:])
-		if role != "" && !strings.ContainsAny(role, "/,") {
-			if rest == "" {
-				return "", nil, fmt.Errorf("disk role '%s' must have at least one disk", role)
-			}
-			name = role
-			diskPart = rest
-		}
+	if strings.Contains(config, ":") {
+		return "", nil, fmt.Errorf("legacy 'role:paths' disk syntax was removed; pass pure comma-separated paths (':' between suites is split by the CLI before this parser)")
 	}
+	diskPart := config
 	for _, d := range strings.Split(diskPart, ",") {
 		d = strings.TrimSpace(d)
 		if d != "" {

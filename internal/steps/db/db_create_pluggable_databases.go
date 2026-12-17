@@ -72,7 +72,7 @@ func stepCreatePluggableDatabases() *runner.Step {
 			toCreate := filterMissingPDBSpecs(specs, status)
 			openTargets := PDBOpenTargetNames(specs)
 
-			dbLogPhase(ctx, "plan", fmt.Sprintf("C-024: Create %d PDB(s) (skip %d existing) in CDB$ROOT", len(toCreate), len(specs)-len(toCreate)))
+			dbLogPhase(ctx, "plan", fmt.Sprintf("%s: Create %d PDB(s) (skip %d existing) in CDB$ROOT", ctx.CurrentStepID, len(toCreate), len(specs)-len(toCreate)))
 			for _, s := range specs {
 				if st := pdbStatusForName(status, s.Name); st != "" {
 					ctx.Logger.Info("  PDB %s: already exists (status=%s), skip CREATE", s.Name, st)

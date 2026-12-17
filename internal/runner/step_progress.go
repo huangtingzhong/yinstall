@@ -1,13 +1,13 @@
 package runner
 
-// StepProgress 维护「有意义」的安装进度：仅对实际计入进度的步骤递增序号；
-// Optional 步骤在 PreCheck 判定跳过时既不占序号也不占总数，若实际执行则动态扩大 Total。
+// StepProgress 维护安装进度：序号只给实际执行的步骤（跳过的 Optional 不占号）；
+// Total 为冻结分母（BUG-09：入口按最终列表全长一次算定，运行期不变）。
 type StepProgress struct {
 	total int
 	next  int
 }
 
-// NewStepProgress 创建进度计数器；plannedTotal 通常为非 Optional 步骤数（安装 + 挂钩 collect 等）。
+// NewStepProgress 创建进度计数器；plannedTotal 为最终步骤列表全长（BUG-09 冻结分母，运行期不变）。
 func NewStepProgress(plannedTotal int) *StepProgress {
 	if plannedTotal < 0 {
 		plannedTotal = 0
@@ -15,7 +15,7 @@ func NewStepProgress(plannedTotal int) *StepProgress {
 	return &StepProgress{total: plannedTotal}
 }
 
-// Total 返回当前分母（含运行中动态纳入的 Optional 步骤）。
+// Total 返回冻结分母（BUG-09：运行期不变）。
 func (p *StepProgress) Total() int {
 	if p == nil {
 		return 0
@@ -42,12 +42,13 @@ func (p *StepProgress) assignProgress() (index, total int) {
 	return index, total
 }
 
-// includeOptionalRunning 在 Optional 步骤确定执行（PreCheck 通过）时扩大 Total 并分配序号。
+// includeOptionalRunning 在 Optional 步骤确定执行（PreCheck 通过）时分配序号。
+// BUG-09：不再动态扩大 Total——分母由入口按最终步骤列表全长冻结，全程稳定；
+// 被跳过的 Optional 不占序号（索引稀疏但恒 <= Total）。
 func (p *StepProgress) includeOptionalRunning() (index, total int) {
 	if p == nil {
 		return 0, 0
 	}
-	p.total++
 	return p.assignProgress()
 }
 
@@ -62,7 +63,8 @@ func CountNonOptionalSteps(steps []*Step) int {
 	return n
 }
 
-// CountCollectProgressSteps 统计 collect 管线进度分母；skipConnectivity 为 true 时不计 R-001（安装挂钩复用连接）。
+// CountCollectProgressSteps 统计 collect 管线进度分母（BUG-09：全长基线，含 Optional；
+// skipConnectivity 为 true 时不计 R-001——安装挂钩复用连接）。
 func CountCollectProgressSteps(steps []*Step, skipConnectivity bool) int {
 	n := 0
 	for _, s := range steps {
@@ -72,9 +74,7 @@ func CountCollectProgressSteps(steps []*Step, skipConnectivity bool) int {
 		if skipConnectivity && s.ID == "R-001" {
 			continue
 		}
-		if !s.Optional {
-			n++
-		}
+		n++
 	}
 	return n
 }

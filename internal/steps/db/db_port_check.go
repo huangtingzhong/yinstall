@@ -92,7 +92,7 @@ func stepPortCheck() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-002: Check Begin Port Available")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Check Begin Port Available")
 			beginPort := ctx.GetParamInt("db_begin_port", 1688)
 			installPath := ctx.GetParamString("db_install_path", "/data/yashan/yasdb_home")
 			clusterName := ctx.GetParamString("db_cluster_name", "yashandb")

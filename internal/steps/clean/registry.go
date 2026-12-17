@@ -23,6 +23,7 @@ func GetDBCleanSteps() []*runner.Step {
 			{New: StepCleanDB001QueryYACDisks},
 			{New: StepCleanDBDetachStandby},
 			{New: StepCleanDB002StopProcesses},
+			{New: StepCleanReleaseYACVIPs, FixedID: "CLEAN-DB-VIP"}, // BUG-05：不占顺序号
 			{New: StepCleanDB003RemoveDirectories},
 			{New: StepCleanDB004RemoveConfig},
 			{New: StepCleanDB005CleanYACDisks},

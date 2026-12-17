@@ -25,6 +25,7 @@ func GetAllSteps() []*runner.Step {
 			{New: stepScannameCheck},
 
 			{New: stepGenConfig},
+			{New: stepPatchHAClusterTOML},
 			{New: StepSetDBTimezone},
 			{New: stepSetCharacterSet},
 			{New: stepDisableArchivelog},

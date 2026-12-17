@@ -29,7 +29,7 @@ func stepConfigureDefaultProfile() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", fmt.Sprintf("C-025: Configure Default Profile in CDB$ROOT (profile+date_format)"))
+			dbLogPhase(ctx, "plan", fmt.Sprintf("%s: Configure Default Profile in CDB$ROOT (profile+date_format)", ctx.CurrentStepID))
 			firstHost := ctx.HostsToRun()[0]
 			hctx := ctx.ForHost(firstHost)
 
@@ -66,7 +66,7 @@ func stepConfigureDefaultProfile() *runner.Step {
 			}
 
 			hctx.Logger.Info("Post-install SQL completed (profile_skipped=%v)", profileSkipped)
-			hctx.Logger.Info("Note: date_format (SPFILE) takes effect after C-030 cluster restart")
+			hctx.Logger.Info("Note: date_format (SPFILE) takes effect after %s cluster restart", StepIDByName("Restart Database"))
 			return nil
 		},
 

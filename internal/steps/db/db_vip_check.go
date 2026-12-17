@@ -8,6 +8,7 @@ import (
 	commonos "github.com/yinstall/internal/common/os"
 	"github.com/yinstall/internal/logging"
 	"github.com/yinstall/internal/runner"
+	ossteps "github.com/yinstall/internal/steps/os"
 )
 
 const maxVIPSearchAttempts = 10
@@ -52,12 +53,16 @@ func stepVipCheck() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-009: Validate or Auto-Generate VIP")
+			dbLogPhase(ctx, "plan", "Validate or Auto-Generate VIP")
 			if !ctx.GetParamBool("yac_mode", false) {
 				return nil
 			}
 			if !YACAccessModeRequiresVIP(ctx.GetParamString("yac_access_mode", "vip")) {
 				return nil
+			}
+			// HA（-t 多套）：必须显式多套 VIP，禁止 auto-gen（A7）；按套校验、从套内首节点 ping
+			if ctx.GetParamBool("db_want_ha", false) {
+				return RunYACHAVIPValidationPerSuite(HostExecsFromStepContext(ctx), ctx.Params, ctx.Logger)
 			}
 			return RunVIPValidationOrAutoGenerate(HostExecsFromStepContext(ctx), ctx.Params, ctx.Logger)
 		},
@@ -89,6 +94,50 @@ func ValidateYACVIPsConfigured(hosts []HostExec, vips []string, logger *logging.
 	}
 	if logger != nil {
 		logger.Info("VIP addresses validated: %v (not in use)", vips)
+	}
+	return nil
+}
+
+// RunYACHAVIPValidationPerSuite YAC HA（-t 多套）VIP 校验（A7）：必须显式多套（禁止 auto-gen），
+// 每套 VIP 数=该套节点数，从该套首节点 ping（禁止把备套 VIP 拿到主节点当本机地址误检，§13.3.1）。
+func RunYACHAVIPValidationPerSuite(hosts []HostExec, params map[string]interface{}, logger *logging.Logger) error {
+	vipSuites, _ := params["yac_vips_suites"].([]string)
+	allNames := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		allNames = append(allNames, h.Host)
+	}
+	groups := ossteps.SuiteHostsFromParams(params, allNames)
+	if len(groups) < 2 {
+		return fmt.Errorf("YAC HA VIP check requires ':'-separated --targets suites")
+	}
+	if len(vipSuites) != len(groups) {
+		return fmt.Errorf("--yac-vips is required for YAC HA with vip/scan access mode: pass one VIP list per ':' suite matching --targets (e.g. --yac-vips vip1,vip2:vip3,vip4); auto-generation is disabled for HA")
+	}
+	for k, g := range groups {
+		suiteHosts := c001HostsInSet(hosts, g)
+		if len(suiteHosts) == 0 {
+			return fmt.Errorf("suite %d has no reachable hosts for VIP check", k+1)
+		}
+		var vips []string
+		for _, v := range strings.Split(vipSuites[k], ",") {
+			if v = strings.TrimSpace(v); v != "" {
+				vips = append(vips, v)
+			}
+		}
+		if err := ValidateYACVIPList(vips, len(suiteHosts)); err != nil {
+			return fmt.Errorf("suite %d: %w", k+1, err)
+		}
+		for _, vip := range vips {
+			host := NormalizeYACVIPHost(vip)
+			inUse, err := commonos.PingFromHost(&pingExecutorAdapter{e: suiteHosts[0].Executor}, host)
+			if err != nil {
+				return fmt.Errorf("suite %d: failed to check VIP %s: %w", k+1, host, err)
+			}
+			if inUse {
+				return fmt.Errorf("suite %d: VIP %s is already in use by another server (ping responded)", k+1, host)
+			}
+		}
+		logger.Info("Suite %d VIPs validated: %v (not in use, pinged from %s)", k+1, vips, suiteHosts[0].Host)
 	}
 	return nil
 }

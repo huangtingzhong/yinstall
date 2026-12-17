@@ -35,7 +35,20 @@ func stepAutoDiscoverSharedDisks() *runner.Step {
 				return fmt.Errorf("not in YAC mode, skipping auto-discovery")
 			}
 
-			// 检查是否已经配置了磁盘组参数
+			// 多套 HA：任一套缺显式盘即需要发现（套内 1 节点且无显式盘 → Error 由 Action 判定）
+			groups := HostGroupsFromParams(ctx.Params)
+			if len(groups) > 1 {
+				for k := range groups {
+					if SuiteParamString(ctx.Params, "yac_systemdg", k) == "" &&
+						SuiteParamString(ctx.Params, "yac_datadg", k) == "" &&
+						SuiteParamString(ctx.Params, "yac_archdg", k) == "" {
+						return nil
+					}
+				}
+				return fmt.Errorf("all suites have explicit disk groups, skipping auto-discovery")
+			}
+
+			// 单套：任一盘参已配置即跳过（现网行为）
 			systemdg := ctx.GetParamString("yac_systemdg", "")
 			datadg := ctx.GetParamString("yac_datadg", "")
 			archdg := ctx.GetParamString("yac_archdg", "")
@@ -69,6 +82,11 @@ func stepAutoDiscoverSharedDisks() *runner.Step {
 			systemdgSizeMax, err := parseSizeToBytes(systemdgSizeMaxStr)
 			if err != nil {
 				return fmt.Errorf("invalid yac_systemdg_size_max: %w", err)
+			}
+
+			// 多套 HA：逐套发现（套内主机间交集；禁止主∪备一起 match）
+			if groups := HostGroupsFromParams(ctx.Params); len(groups) > 1 {
+				return runAutoDiscoverPerSuite(ctx, groups, diskPattern, excludeDisks, systemdgSizeMax)
 			}
 
 			ctx.Logger.Info("Configuration:")
@@ -700,4 +718,83 @@ func matchPattern(s, pattern string) bool {
 		}
 	}
 	return s == pattern
+}
+
+// runAutoDiscoverPerSuite 多套 HA 自动发现：每套在套内主机间匹配共享盘并写回该套盘参（主套同步全局键）。
+// 套内仅 1 节点且无显式盘 → Error（须显式 --yac-*dg）。
+func runAutoDiscoverPerSuite(ctx *runner.StepContext, groups [][]string, diskPattern string, excludeDisks []string, systemdgSizeMax int64) error {
+	archdgEnabled := ctx.GetParamBool("yac_archdg_enable", false)
+	for k := range groups {
+		if SuiteParamString(ctx.Params, "yac_systemdg", k) != "" ||
+			SuiteParamString(ctx.Params, "yac_datadg", k) != "" ||
+			SuiteParamString(ctx.Params, "yac_archdg", k) != "" {
+			ctx.Logger.Info("Suite %d/%d: explicit disk groups present, skipping discovery", k+1, len(groups))
+			continue
+		}
+		suiteHosts := SuiteTargetHosts(ctx, k)
+		if len(suiteHosts) < 2 {
+			return fmt.Errorf("suite %d has a single node and no explicit disk groups; pass --yac-systemdg/--yac-datadg for this suite", k+1)
+		}
+		ctx.Logger.Info("Suite %d/%d: discovering shared disks on %d host(s)", k+1, len(groups), len(suiteHosts))
+
+		allNodeDisks, err := scanDisksOnTargetHosts(ctx, suiteHosts, diskPattern, excludeDisks)
+		if err != nil {
+			return fmt.Errorf("suite %d: failed to scan disks: %w", k+1, err)
+		}
+		sharedDisks, err := matchSharedDisks(ctx, allNodeDisks)
+		if err != nil {
+			return fmt.Errorf("suite %d: failed to match disks: %w", k+1, err)
+		}
+		if len(sharedDisks) == 0 {
+			return fmt.Errorf("suite %d: no shared disks found across its hosts", k+1)
+		}
+		ctx.Logger.Info("Suite %d: found %d shared disks", k+1, len(sharedDisks))
+
+		systemdgDisks, datadgDisks, archdgDisk, err := classifyDisksBySize(ctx, sharedDisks, systemdgSizeMax, archdgEnabled)
+		if err != nil {
+			return fmt.Errorf("suite %d: %w", k+1, err)
+		}
+		if len(systemdgDisks) == 0 {
+			return fmt.Errorf("suite %d: no disks found for systemdg (size < threshold)", k+1)
+		}
+		if len(datadgDisks) == 0 && archdgDisk == nil {
+			return fmt.Errorf("suite %d: no disks found for datadg (size >= threshold)", k+1)
+		}
+
+		systemdgParam := generateDiskGroupParam("systemdg", systemdgDisks)
+		datadgParam := generateDiskGroupParam("datadg", datadgDisks)
+		archdgParam := ""
+		if archdgDisk != nil {
+			archdgParam = generateDiskGroupParam("archdg", []*DiskInfo{archdgDisk})
+		}
+		UpdateSuiteDGParams(ctx.Params, k, systemdgParam, datadgParam, archdgParam)
+
+		ctx.Logger.Info("Suite %d auto-discovery results:", k+1)
+		ctx.Logger.Info("  SystemDG: %s", systemdgParam)
+		ctx.Logger.Info("  DataDG:   %s", datadgParam)
+		if archdgParam != "" {
+			ctx.Logger.Info("  ArchDG:   %s", archdgParam)
+		}
+		if k == 0 {
+			ctx.SetResult("auto_discovered_systemdg", systemdgParam)
+			ctx.SetResult("auto_discovered_datadg", datadgParam)
+			ctx.SetResult("auto_discovered_archdg", archdgParam)
+		}
+	}
+	return nil
+}
+
+// scanDisksOnTargetHosts 在给定 TargetHost 子集上扫描磁盘（多套按套发现用）。
+func scanDisksOnTargetHosts(ctx *runner.StepContext, hosts []runner.TargetHost, diskPattern string, excludeDisks []string) (map[string][]*DiskInfo, error) {
+	allNodeDisks := make(map[string][]*DiskInfo)
+	for _, host := range hosts {
+		hostCtx := ctx.ForHost(host)
+		disks, err := scanDisksOnNode(hostCtx, diskPattern, excludeDisks)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan node %s: %w", host.Host, err)
+		}
+		allNodeDisks[host.Host] = disks
+		ctx.Logger.Info("  Node %s: found %d candidate disks", host.Host, len(disks))
+	}
+	return allNodeDisks, nil
 }

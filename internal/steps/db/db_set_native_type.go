@@ -39,7 +39,7 @@ func stepSetNativeType() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-018: Set Native Type")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Set Native Type")
 			useNativeType := ctx.GetParamBool("db_use_native_type", false)
 			stageDir := ctx.GetParamString("db_stage_dir", "/home/yashan/install")
 			clusterName := ctx.GetParamString("db_cluster_name", "yashandb")

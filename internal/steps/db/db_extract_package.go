@@ -50,7 +50,7 @@ func stepExtractPackage() *runner.Step {
 
 		// C-005 仅在首节点执行（单机/YAC 都只需在首节点解压，yasboot package install 会自动分发到所有节点）
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-007: Extract Package")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Extract Package")
 			pkgPath := ctx.GetParamString("db_package", "")
 			stageDir := ctx.GetParamString("db_stage_dir", "/home/yashan/install")
 			user := ctx.GetParamString("os_user", "yashan")

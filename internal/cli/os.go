@@ -114,6 +114,8 @@ type HostInfo struct {
 	Executor       ssh.Executor
 	OSInfo         *runner.OSInfo
 	TargetPlatform string
+	// 多套 HA 时本机所属套下标（host_groups 推导；单套为 -1）
+	SuiteIndex int
 	// 连通性步骤（B-001/S-01/R-001）PreCheck 写入 Results 的快照，供后续归档步骤使用。
 	Hostname    string
 	CPUCores    string
@@ -154,6 +156,21 @@ func runOS(cmd *cobra.Command, args []string) error {
 		flags.Local = false
 	}
 
+	// 解析 -t 多套（冒号=套间分隔；重复 flag 按出现顺序拼接）；os 与 db 同按主组分流拓扑。
+	targetGroups, err := ParseColonGroups(flags.Targets)
+	if err != nil {
+		return fmt.Errorf("invalid --targets: %w", err)
+	}
+	wantHATopology := len(targetGroups) >= 2
+	if len(targetGroups) > 0 {
+		flags.Targets = FlattenGroups(targetGroups)
+	}
+	if wantHATopology {
+		if _, _, err := ValidateHATargetGroups(targetGroups); err != nil {
+			return err
+		}
+	}
+
 	ResolveOSUserPassword(cmd, flags, osUser, &osUserPassword)
 
 	rid := flags.RunID
@@ -170,15 +187,51 @@ func runOS(cmd *cobra.Command, args []string) error {
 	logger.Info("Starting OS preparation (RunID: %s)", rid)
 	logger.Info("Targets: %v", flags.Targets)
 
-	// 判定 YAC 模式：targets >= 2 时自动启用，或由参数手动启用
-	isYACMode := yacMode || len(flags.Targets) >= 2
+	// 判定 YAC 模式：无 ':' 时现网不变（targets>=2 自动 YAC）；有 ':'（HA）按主组节点数分流 SE HA / YAC HA。
+	isYACMode := yacMode
+	if wantHATopology {
+		isYACMode = len(targetGroups[0]) >= 2 || yacMode
+	} else {
+		isYACMode = yacMode || len(flags.Targets) >= 2
+	}
+	if wantHATopology {
+		logger.Info("HA topology: %d suite(s), %d host(s) total (primary suite: %v)", len(targetGroups), len(flags.Targets), targetGroups[0])
+		if isYACMode {
+			suiteCount := len(targetGroups)
+			// 盘三参：纯路径 + legacy role 拒绝（ParseDiskPathSuites）
+			for _, f := range []struct{ raw, name string }{
+				{yacSystemDG, "yac-systemdg"}, {yacDataDG, "yac-datadg"}, {yacArchDG, "yac-archdg"},
+			} {
+				if strings.Contains(f.raw, ":") {
+					if _, err := ParseDiskPathSuites(f.raw, f.name, suiteCount); err != nil {
+						return err
+					}
+				}
+			}
+			// scan-ips 为网段/IP 类，须 ParseAlignedSuites（与 db.go / writeHASuiteParams 一致；勿走盘解析器）
+			if _, err := ParseAlignedSuites(yacScanIPs, "yac-scan-ips", suiteCount); err != nil {
+				return err
+			}
+		} else if strings.TrimSpace(yacSystemDG) != "" || strings.TrimSpace(yacDataDG) != "" ||
+			strings.TrimSpace(yacArchDG) != "" || strings.TrimSpace(yacScanIPs) != "" {
+			// SE HA 禁 --yac-* 盘/SCAN 参数（CE 备组须 --yac；与 db 校验一致）。
+			return fmt.Errorf("--yac-systemdg/--yac-datadg/--yac-archdg/--yac-scan-ips are not supported for SE HA (--targets ':' suites without --yac)")
+		}
+	}
 	if isYACMode {
 		logger.Info("YAC mode: enabled (%d hosts)", len(flags.Targets))
+	} else if wantHATopology {
+		logger.Info("SE HA mode: %d host(s) across %d suite(s)", len(flags.Targets), len(targetGroups))
 	} else {
 		logger.Info("Standalone mode: single host")
 	}
 
 	params := buildOSParams(isYACMode, len(flags.Targets))
+	if wantHATopology {
+		if err := writeHASuiteParams(params, targetGroups, logger); err != nil {
+			return err
+		}
+	}
 	params["sudo"] = flags.UseSudo
 	params["ssh_port"] = flags.SSHPort
 	params["yasboot_ssh_port"] = flags.YasbootSSHPort
@@ -221,7 +274,7 @@ func runOS(cmd *cobra.Command, args []string) error {
 			otherSteps = append(otherSteps, step)
 		}
 	}
-	plannedProgress := runner.CountNonOptionalSteps(steps)
+	plannedProgress := len(steps) // BUG-09：分母=最终列表全长（冻结）
 	if flags.ArchiveOnSuccess && !flags.DryRun && !flags.Precheck {
 		plannedProgress += CountArchiveCollectSteps("os", isYACMode, flags)
 	}

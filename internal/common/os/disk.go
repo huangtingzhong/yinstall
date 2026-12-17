@@ -66,7 +66,7 @@ func blockBaseName(path string) string {
 }
 
 // ClassifyDiskPathLocal 根据路径与 readlink -f 目标做本地分类（便于单测）。
-// resolvedTarget 仅对 mapper/dm 有意义；裸盘可传空。
+// resolvedTarget 对 mapper/dm 与别名 symlink（如 /dev/yfs/*）有意义；裸盘可传空。
 func ClassifyDiskPathLocal(disk, resolvedTarget string) DiskPathKind {
 	disk = strings.TrimSpace(disk)
 	base := blockBaseName(disk)
@@ -82,17 +82,22 @@ func ClassifyDiskPathLocal(disk, resolvedTarget string) DiskPathKind {
 		}
 		return DiskRealDM
 	}
+	// 别名 symlink（/dev/yfs/sys1 → /dev/nvme0n2）按解析目标分类（RH1：
+	// 未跟随曾被判 bare_other，误 need_os_multipath 后 C-012 取不到 WWID）
+	if strings.HasPrefix(blockBaseName(resolvedTarget), "nvme") {
+		return DiskBareNVMe
+	}
 	return DiskBareOther
 }
 
 // ClassifyDiskPath 在目标机上分类磁盘路径。
+// 非裸 nvme / 华为盘一律 readlink -f 解析后再分类（别名 symlink 跟随目标）。
 func ClassifyDiskPath(ctx *runner.StepContext, disk string) (DiskPathKind, error) {
 	disk = strings.TrimSpace(disk)
 	if disk == "" {
 		return "", fmt.Errorf("empty disk path")
 	}
-	if strings.HasPrefix(blockBaseName(disk), "nvme") || IsHuaweiMultipathDisk(disk) ||
-		!(strings.HasPrefix(disk, "/dev/mapper/") || strings.HasPrefix(disk, "/dev/dm-")) {
+	if strings.HasPrefix(blockBaseName(disk), "nvme") || IsHuaweiMultipathDisk(disk) {
 		return ClassifyDiskPathLocal(disk, ""), nil
 	}
 	resolved := ""
@@ -188,11 +193,33 @@ func ResolveYACDiskStoragePolicy(ctx *runner.StepContext, disks []string) (YACDi
 // 对于华为存储多路径磁盘，使用 udevadm info 获取 WWID
 func GetDiskWWID(ctx *runner.StepContext, disk string) (string, error) {
 	devName := strings.TrimPrefix(disk, "/dev/")
+	devPath := disk
 	wwid := ""
 
 	// 华为存储多路径磁盘特殊处理
 	if IsHuaweiMultipathDisk(disk) {
 		return GetHuaweiDiskWWID(ctx, disk)
+	}
+
+	// 别名 symlink（/dev/yfs/sys1 等）先解析真实块设备（RH1）；
+	// 解析到 dm 时下钻 /sys/block/dm-X/slaves 取底层盘，
+	// 保证 WWID 与 multipath -ll 展示一致（C-012 靠它映射多路径别名）
+	if ctx != nil && !IsMultipathDisk(disk) && strings.Contains(devName, "/") {
+		if res, _ := ctx.Execute(fmt.Sprintf("readlink -f %s 2>/dev/null", disk), false); res != nil && res.GetExitCode() == 0 {
+			if real := strings.TrimSpace(res.GetStdout()); real != "" {
+				devName = blockBaseName(real)
+				devPath = real
+				if strings.HasPrefix(devName, "dm-") {
+					cmd := fmt.Sprintf("ls /sys/block/%s/slaves/ 2>/dev/null | head -1", devName)
+					if r2, _ := ctx.Execute(cmd, false); r2 != nil && r2.GetExitCode() == 0 {
+						if slave := blockBaseName(strings.TrimSpace(r2.GetStdout())); slave != "" {
+							devName = slave
+							devPath = "/dev/" + slave
+						}
+					}
+				}
+			}
+		}
 	}
 
 	// 判断是否为 NVMe 设备
@@ -226,7 +253,7 @@ func GetDiskWWID(ctx *runner.StepContext, disk string) (string, error) {
 
 		// 使用 nvme id-ns 命令获取 NGUID
 		if wwid == "" {
-			cmd = fmt.Sprintf("nvme id-ns %s 2>/dev/null | grep -i nguid | awk '{print $NF}'", disk)
+			cmd = fmt.Sprintf("nvme id-ns %s 2>/dev/null | grep -i nguid | awk '{print $NF}'", devPath)
 			result, _ = ctx.Execute(cmd, false)
 			if result != nil && result.GetExitCode() == 0 {
 				nguid := strings.TrimSpace(result.GetStdout())
@@ -238,7 +265,7 @@ func GetDiskWWID(ctx *runner.StepContext, disk string) (string, error) {
 
 		// 使用 nvme id-ns 命令获取 EUI64
 		if wwid == "" {
-			cmd = fmt.Sprintf("nvme id-ns %s 2>/dev/null | grep -i eui64 | awk '{print $NF}'", disk)
+			cmd = fmt.Sprintf("nvme id-ns %s 2>/dev/null | grep -i eui64 | awk '{print $NF}'", devPath)
 			result, _ = ctx.Execute(cmd, false)
 			if result != nil && result.GetExitCode() == 0 {
 				eui64 := strings.TrimSpace(result.GetStdout())
@@ -249,7 +276,7 @@ func GetDiskWWID(ctx *runner.StepContext, disk string) (string, error) {
 		}
 	} else {
 		// SCSI/SAS/SAN 设备：使用 scsi_id 获取 WWID
-		cmd := fmt.Sprintf("/lib/udev/scsi_id --whitelisted --replace-whitespace --device=%s 2>/dev/null", disk)
+		cmd := fmt.Sprintf("/lib/udev/scsi_id --whitelisted --replace-whitespace --device=%s 2>/dev/null", devPath)
 		result, _ := ctx.Execute(cmd, false)
 
 		if result != nil && result.GetExitCode() == 0 {
@@ -258,7 +285,7 @@ func GetDiskWWID(ctx *runner.StepContext, disk string) (string, error) {
 
 		// 尝试 udevadm 获取 ID_WWN
 		if wwid == "" {
-			cmd = fmt.Sprintf("udevadm info --query=property --name=%s 2>/dev/null | grep -E '^ID_WWN=' | cut -d= -f2", disk)
+			cmd = fmt.Sprintf("udevadm info --query=property --name=%s 2>/dev/null | grep -E '^ID_WWN=' | cut -d= -f2", devPath)
 			result, _ = ctx.Execute(cmd, false)
 			if result != nil && result.GetExitCode() == 0 {
 				wwid = strings.TrimSpace(result.GetStdout())
@@ -267,7 +294,7 @@ func GetDiskWWID(ctx *runner.StepContext, disk string) (string, error) {
 
 		// 尝试 udevadm 获取 ID_SERIAL
 		if wwid == "" {
-			cmd = fmt.Sprintf("udevadm info --query=property --name=%s 2>/dev/null | grep -E '^ID_SERIAL=' | cut -d= -f2", disk)
+			cmd = fmt.Sprintf("udevadm info --query=property --name=%s 2>/dev/null | grep -E '^ID_SERIAL=' | cut -d= -f2", devPath)
 			result, _ = ctx.Execute(cmd, false)
 			if result != nil && result.GetExitCode() == 0 {
 				wwid = strings.TrimSpace(result.GetStdout())

@@ -232,6 +232,8 @@ func runStressOS(cmd *cobra.Command, args []string) error {
 	} else {
 		flags.Local = false
 	}
+	// stressos 无套语义：':' 与 ',' 统一按 ',' 展开保序。
+	flags.Targets = FlattenTargetFlags(flags.Targets)
 
 	// 确定输出目录（默认 ./output/stress/<timestamp>，无写权限时回退到系统临时目录）
 	outDir, outFallback, err := archive.ResolveOutputDir(flags.Output, "stress")

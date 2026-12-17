@@ -37,13 +37,14 @@ func stepRestartDatabase() *runner.Step {
 			if err != nil {
 				return err
 			}
-			isYAC := hctx.GetParamBool("yac_mode", false) || len(ctx.TargetHosts) > 1
+			// A18：仅看 yac_mode（SE HA 多 host 不再误判 YAC）
+			isYAC := hctx.GetParamBool("yac_mode", false)
 
 			if isYAC {
-				dbLogPhase(ctx, "plan", fmt.Sprintf("C-030: yasboot cluster restart (YAC, all nodes) cluster=%s", clusterName))
+				dbLogPhase(ctx, "plan", fmt.Sprintf("%s: yasboot cluster restart (YAC, all nodes) cluster=%s", ctx.CurrentStepID, clusterName))
 				hctx.Logger.Info("YAC mode: restarting cluster %s from first node (all nodes will restart)", clusterName)
 			} else {
-				dbLogPhase(ctx, "plan", fmt.Sprintf("C-030: yasboot cluster restart cluster=%s", clusterName))
+				dbLogPhase(ctx, "plan", fmt.Sprintf("%s: yasboot cluster restart cluster=%s", ctx.CurrentStepID, clusterName))
 			}
 
 			restartCmd := BuildClusterRestartCommand(clusterName, "")
@@ -71,7 +72,8 @@ func stepRestartDatabase() *runner.Step {
 			if err != nil {
 				return err
 			}
-			isYAC := hctx.GetParamBool("yac_mode", false) || len(ctx.TargetHosts) > 1
+			// A18：仅看 yac_mode（SE HA 多 host 不再误判 YAC）
+			isYAC := hctx.GetParamBool("yac_mode", false)
 
 			statusCmd := fmt.Sprintf("yasboot cluster status -c %s -d", clusterName)
 			result, err := commonos.ExecuteAsUserWithEnvCheck(hctx, user, envFile, statusCmd, false)

@@ -207,7 +207,7 @@ func init() {
 	rootCmd.PersistentFlags().BoolVarP(&listSteps, "list-steps", "l", false, "List step catalog for the subcommand (IDs, order, descriptions) and exit")
 
 	// SSH 参数
-	rootCmd.PersistentFlags().StringSliceVarP(&targets, "targets", "t", nil, "Target hosts (comma-separated)")
+	rootCmd.PersistentFlags().StringArrayVarP(&targets, "targets", "t", nil, "Target hosts (single flag: comma=same suite, colon=suites with first=primary, e.g. 'ip1,ip2:ip3,ip4'; repeated flags join with colon - BREAKING: use one comma list for a single cluster)")
 	rootCmd.PersistentFlags().IntVarP(&sshPort, "ssh-port", "p", 22, "SSH port")
 	rootCmd.PersistentFlags().IntVar(&yasbootSshPort, "yasboot-ssh-port", 0, "SSH port passed to yasboot remote operations (--port; 0 = same as --ssh-port)")
 	rootCmd.PersistentFlags().StringVarP(&sshUser, "ssh-user", "u", "root", "SSH user")

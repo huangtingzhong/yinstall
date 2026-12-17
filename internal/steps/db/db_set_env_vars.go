@@ -28,7 +28,7 @@ func stepSetEnvVars() *runner.Step {
 		},
 
 		Action: func(ctx *runner.StepContext) error {
-			dbLogPhase(ctx, "plan", "C-023: Set Environment Variables")
+			dbLogPhase(ctx, "plan", ctx.CurrentStepID+": Set Environment Variables")
 			for _, th := range ctx.HostsToRun() {
 				hctx := ctx.ForHost(th)
 				user := hctx.GetParamString("os_user", "yashan")

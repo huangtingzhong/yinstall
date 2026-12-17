@@ -129,7 +129,8 @@ func omBaseParams(cmd *cobra.Command, flags GlobalFlags) map[string]interface{} 
 		"om_new_ssh_key":            omNewSSHKey,
 	}
 	if len(flags.Targets) > 0 {
-		params["standby_targets"] = flags.Targets
+		// om 无套语义：':' 与 ',' 统一按 ',' 展开保序。
+		params["standby_targets"] = FlattenTargetFlags(flags.Targets)
 	}
 	return params
 }
@@ -160,8 +161,9 @@ func mergeOMOSParams(params map[string]interface{}, cmd *cobra.Command) {
 func omResolveOmIP() string {
 	flags := GetGlobalFlags()
 	extras := []string{omCmdCurrent}
-	if len(flags.Targets) > 0 {
-		extras = append(extras, flags.Targets[0])
+	// om 无套语义：取展平后首个 target（':' 与 ',' 均已切开）。
+	if ft := FlattenTargetFlags(flags.Targets); len(ft) > 0 {
+		extras = append(extras, ft[0])
 	}
 	return ResolveGlobalOmIP(extras...)
 }
@@ -189,6 +191,8 @@ func runOMMigrateCmd(cmd *cobra.Command, args []string) error {
 		PrintOMMigrateStepCatalog(omSkipOS)
 		return nil
 	}
+	// om 无套语义：':' 与 ',' 统一按 ',' 展开保序。
+	flags.Targets = FlattenTargetFlags(flags.Targets)
 	entryOm := flags.OmIP
 	cur := omsteps.ResolveOMMigrateCurrent(omCmdCurrent, entryOm)
 	mig, err := omsteps.ValidateOMMigrateParams(omCmdCurrent, omCmdNew, entryOm)
@@ -261,6 +265,8 @@ func runOMDeploySecondaryCmd(cmd *cobra.Command, args []string) error {
 		printStepSection("OM secondary", omsteps.GetDeploySecondarySteps())
 		return nil
 	}
+	// om 无套语义：':' 与 ',' 统一按 ',' 展开保序。
+	flags.Targets = FlattenTargetFlags(flags.Targets)
 	scope := strings.ToLower(strings.TrimSpace(omCmdScope))
 	if scope != "targets" && scope != "cluster" {
 		return fmt.Errorf("--scope must be targets or cluster")

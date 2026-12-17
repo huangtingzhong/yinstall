@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/yinstall/internal/runner"
+	dbsteps "github.com/yinstall/internal/steps/db"
 )
 
 // stepInstallSoftware 安装软件到备库节点步骤
@@ -37,6 +38,10 @@ func stepInstallSoftware() *runner.Step {
 			standbyLogPhase(ctx, "plan", "E-012: Install Software on Standby")
 			if hid := strings.TrimSpace(ctx.GetParamString("standby_host_id", "")); hid != "" {
 				ctx.Logger.Info("Same-host expansion (host-id=%s): skip yasboot host add (reuse existing host software/agent)", hid)
+				// K6/BUG-11：同机路径同样执行兜底（幂等；显式取 params 备机集合，缺失回退 ctx）
+				if err := runLibsslFallbackForStandby(ctx, GetPrimaryOSUser(ctx), ctx.GetParamString("db_cluster_name", "yashandb")); err != nil {
+					return err
+				}
 				standbyLogPhase(ctx, "install-done", "skip host add (same-host)")
 				return nil
 			}
@@ -103,6 +108,11 @@ func stepInstallSoftware() *runner.Step {
 				}
 			}
 
+			// K6/BUG-11：软件落盘后对备库节点执行兜底并校验（E-013 起实例前；失效当场失败）
+			if err := runLibsslFallbackForStandby(ctx, primaryUser, clusterName); err != nil {
+				return err
+			}
+
 			ctx.Logger.Info("Software installation on standby nodes completed")
 			standbyLogPhase(ctx, "install-done", "standby software")
 			return nil
@@ -135,4 +145,16 @@ func stepInstallSoftware() *runner.Step {
 			return nil
 		},
 	}
+}
+
+// runLibsslFallbackForStandby 对备机集合执行 libssl/libcrypto 兜底并校验（BUG-11）。
+// 优先取 cli 注入的 params["standby_target_hosts"]（standby 域 ctx.TargetHosts 恒空，
+// 直接用 RunLibsslFallbackAllHosts 会回退打到主库）；校验失败返回 error 使 E-012 当场失败。
+func runLibsslFallbackForStandby(ctx *runner.StepContext, user, clusterName string) error {
+	if hosts, ok := ctx.Params["standby_target_hosts"].([]runner.TargetHost); ok && len(hosts) > 0 {
+		return dbsteps.RunLibsslFallbackOnTargets(ctx, hosts, user, clusterName)
+	}
+	ctx.Logger.Warn("standby_target_hosts missing in params; libssl fallback falls back to ctx hosts (may only reach OM host)")
+	dbsteps.RunLibsslFallbackAllHosts(ctx, user, clusterName)
+	return nil
 }
